@@ -1,3 +1,7 @@
+## Language
+
+Use English for repository files and GitHub issue titles, bodies, and comments.
+
 ## Agent skills
 
 ### Issue tracker
