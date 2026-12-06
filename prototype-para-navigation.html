@@ -1,0 +1,692 @@
+<!doctype html>
+<!--
+  THROWAWAY PROTOTYPE — issue #6 "Design PARA navigation and the unified web view".
+  Three variants of the PARA navigation + unified content view, switchable via
+  ?variant=A|B|C (or the ←/→ keys, or the floating bar). Sample data only;
+  nothing persists. Delete after the decision is recorded.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PARA navigation — throwaway prototype</title>
+<style>
+:root{
+  --bg:#f4f4f6; --surface:#ffffff; --border:#e3e3e8; --text:#1c1c21; --muted:#6d6d76;
+  --accent:#5b5bd6; --accent-soft:#ececfb;
+  --c-projects:#6366f1; --c-areas:#0ea5e9; --c-resources:#d97706; --c-archives:#8e8e97;
+  --error:#b91c1c; --error-bg:#fef2f2; --error-border:#fecaca;
+  --ok:#16a34a;
+  --radius:10px;
+}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--text);}
+#frame{position:relative;height:640px;overflow:hidden;background:var(--bg);}
+a{color:var(--accent)}
+button{font:inherit;cursor:pointer}
+
+/* ---------- shared bits ---------- */
+.cdot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none}
+.pdots{display:inline-flex;gap:3px;align-items:center;flex:none}
+.pdot{width:8px;height:8px;border-radius:50%;display:inline-block}
+.provchip{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);border:1px solid var(--border);background:var(--surface);border-radius:999px;padding:2px 9px;margin-right:6px}
+.glyph{width:20px;text-align:center;flex:none}
+.grow{flex:1;min-width:0}
+.badge{font-size:10.5px;border-radius:999px;padding:1px 8px;border:1px solid var(--border);color:var(--muted);white-space:nowrap;flex:none}
+.badge.gone{color:var(--error);border-color:var(--error-border);background:var(--error-bg)}
+.row{display:flex;align-items:center;gap:8px;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);margin-bottom:6px}
+.row .t{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .sub{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row.click{cursor:pointer}
+.row.click:hover{border-color:var(--accent)}
+.row.gone{opacity:.8}
+.row.gone .t{text-decoration:line-through;color:var(--muted)}
+.open{font-size:12px;white-space:nowrap;text-decoration:none;flex:none}
+.due{font-size:11px;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:1px 7px;white-space:nowrap;flex:none}
+.due.overdue{color:var(--error);border-color:var(--error-border);background:var(--error-bg)}
+.tlist{border:1px solid var(--border);border-radius:8px;background:var(--surface);padding:8px 12px;margin-bottom:6px}
+.tlisthead{font-weight:600;font-size:12.5px;display:flex;align-items:center;gap:6px;padding-bottom:5px;border-bottom:1px solid var(--border);margin-bottom:4px}
+.task{display:flex;align-items:center;gap:7px;padding:3.5px 2px}
+.tbox{color:var(--muted);flex:none}
+.tbox.done{color:var(--ok)}
+.ttitle.done{text-decoration:line-through;color:var(--muted)}
+.task .src{font-size:11px;flex:none}
+.err{border:1px solid var(--error-border);background:var(--error-bg);color:var(--error);border-radius:8px;padding:9px 12px;display:flex;gap:10px;align-items:center;margin-bottom:6px}
+.err button{margin-left:auto;background:#fff;border:1px solid var(--error-border);color:var(--error);border-radius:6px;padding:3px 10px;flex:none}
+.err button:disabled{opacity:.6;cursor:default}
+.empty{border:1px dashed var(--border);border-radius:8px;padding:20px;text-align:center;color:var(--muted);background:#fafafc}
+.empty .sub2{font-size:12px;margin-top:6px}
+.skel{height:14px;border-radius:6px;background:linear-gradient(90deg,#ececf1 25%,#f7f7fa 50%,#ececf1 75%);background-size:200% 100%;animation:sk 1.1s linear infinite;margin-bottom:9px}
+@keyframes sk{to{background-position:-200% 0}}
+section{margin-top:18px}
+section h3{font-size:11.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:0 0 8px}
+.crumb{color:var(--muted);font-size:12px;margin-bottom:6px}
+.enthead{display:flex;align-items:center;gap:10px}
+.enthead h2{margin:0;font-size:19px}
+.provline{margin-top:8px}
+.overlay{position:absolute;inset:0;background:rgba(20,20,25,.35);display:flex;align-items:center;justify-content:center;z-index:6}
+.sheet{background:var(--surface);border-radius:12px;width:min(560px,94%);max-height:88%;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 12px 40px rgba(0,0,0,.18)}
+.sheet .head{display:flex;align-items:center;gap:8px;padding:11px 14px;border-bottom:1px solid var(--border);flex-wrap:wrap}
+.sheet .head .sub{font-size:11.5px;color:var(--muted)}
+.sheet .body{padding:12px 18px 16px;overflow-y:auto}
+.x{margin-left:auto;background:#f1f1f5;border:0;border-radius:6px;padding:3px 9px;color:var(--muted)}
+.md .h1{font-size:16px;font-weight:700;margin:8px 0 4px}
+.md .h2{font-size:14.5px;font-weight:700;margin:8px 0 4px}
+.md .h3{font-size:13px;font-weight:600;margin:6px 0 3px}
+.md .mdp{margin:6px 0}
+.md .ml,.md .mt{padding:1px 0 1px 6px}
+.wikilink{color:var(--accent);border-bottom:1px dashed var(--accent)}
+.embed{color:var(--muted);background:#f1f1f5;border-radius:6px;padding:1px 6px;font-size:12px}
+
+/* ---------- Variant A: category tree ---------- */
+.va{display:flex;height:100%}
+.va .side{width:232px;flex:none;border-right:1px solid var(--border);background:var(--surface);overflow-y:auto;padding:8px 0;display:flex;flex-direction:column}
+.va .brand{font-weight:700;padding:8px 14px 12px;letter-spacing:.02em}
+.va .cat{padding:7px 14px;font-weight:600;display:flex;gap:8px;align-items:center;cursor:pointer;user-select:none}
+.va .cat:hover{background:#f5f5f8}
+.va .cat .chev{margin-left:auto;color:var(--muted);font-size:11px}
+.va .ent{padding:5px 14px 5px 34px;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:6px}
+.va .ent:hover{background:#f5f5f8}
+.va .ent.sel{background:var(--accent-soft);box-shadow:inset 2px 0 0 var(--accent)}
+.va .ent .ename{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.va .sidefoot{margin-top:auto;padding:10px 14px;font-size:11px;color:var(--muted);border-top:1px solid var(--border)}
+.va .main{flex:1;overflow-y:auto;padding:18px 22px 60px}
+
+/* ---------- Variant B: board ---------- */
+.vb{display:flex;flex-direction:column;height:100%}
+.vb .topbar{display:flex;align-items:baseline;gap:10px;padding:12px 16px 8px}
+.vb .topbar b{font-size:16px}
+.vb .topbar .muted2{font-size:12px;color:var(--muted)}
+.vb .cols{flex:1;display:flex;gap:10px;padding:6px 14px 14px;overflow-x:auto;min-height:0}
+.vb .col{flex:1;min-width:158px;background:#ececf0;border:1px solid var(--border);border-radius:var(--radius);display:flex;flex-direction:column;overflow:hidden}
+.vb .col h4{margin:0;padding:9px 12px;font-size:13px;display:flex;align-items:center;gap:7px;border-bottom:1px solid var(--border);background:var(--surface)}
+.vb .cards{flex:1;overflow-y:auto;padding:8px}
+.vb .card{border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:6px;cursor:pointer;background:var(--surface)}
+.vb .card:hover{border-color:var(--accent)}
+.vb .card.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.vb .cname{font-weight:600;font-size:13px}
+.vb .cmeta{display:flex;align-items:center;gap:6px;margin-top:5px}
+.drawer{position:absolute;inset:0;background:rgba(20,20,25,.3);z-index:6}
+.panel{position:absolute;top:0;right:0;bottom:0;width:min(460px,92%);background:var(--surface);border-left:1px solid var(--border);box-shadow:-10px 0 28px rgba(0,0,0,.12);overflow-y:auto;padding:14px 16px 40px}
+.phead{display:flex;gap:10px;align-items:flex-start;margin-bottom:10px}
+.phead button{background:#f1f1f5;border:0;border-radius:6px;padding:4px 10px;color:var(--muted)}
+.phead h3{margin:0;font-size:17px}
+.phead2{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.phead2 button{background:#f1f1f5;border:0;border-radius:6px;padding:4px 10px;color:var(--muted)}
+.pgroup{border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:10px}
+.pghead{display:flex;align-items:center;gap:7px;margin-bottom:8px}
+.pgroup h5{margin:10px 0 6px;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.pgroup h5:first-of-type{margin-top:0}
+.ntitle{margin:2px 0 0;font-size:16px}
+
+/* ---------- Variant C: search-first list ---------- */
+.vc{display:flex;flex-direction:column;height:100%}
+.vc .top{padding:12px 16px;background:var(--surface);border-bottom:1px solid var(--border)}
+.vc .search{width:100%;padding:8px 12px;border:1px solid var(--border);border-radius:8px;font:inherit;background:#fafafc}
+.vc .search:focus{outline:2px solid var(--accent-soft);border-color:var(--accent)}
+.vc .chips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap;align-items:center}
+.chip{border:1px solid var(--border);border-radius:999px;padding:3px 11px;font-size:12px;cursor:pointer;background:var(--surface);user-select:none}
+.chip.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.chip.ghost{color:var(--muted)}
+.vc .rows{flex:1;overflow-y:auto;padding:12px 16px 60px}
+.erow{border:1px solid var(--border);border-radius:8px;background:var(--surface);margin-bottom:8px;overflow:hidden}
+.ehead{display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:pointer}
+.ehead:hover{background:#f7f7fa}
+.ehead .chev{color:var(--muted);font-size:11px}
+.ebody{border-top:1px solid var(--border);padding:10px 12px 12px;background:#fafafc}
+.ebody .merge{font-size:12px;color:var(--muted);margin-bottom:8px}
+
+/* ---------- floating switcher ---------- */
+#switcher{position:fixed;left:50%;bottom:14px;transform:translateX(-50%);display:flex;align-items:center;gap:2px;background:#1c1c21;color:#fff;border-radius:999px;padding:5px 7px;box-shadow:0 6px 20px rgba(0,0,0,.3);z-index:50;font-size:13px}
+#switcher button{background:transparent;border:0;color:#fff;padding:3px 10px;border-radius:999px}
+#switcher button:hover{background:rgba(255,255,255,.16)}
+#swlabel{padding:0 4px;font-weight:600;white-space:nowrap}
+#swchoose{background:var(--accent);margin-left:5px}
+#swchoose:hover{background:#4a4ac4}
+#swchoose:disabled{opacity:.7;cursor:default}
+</style>
+</head>
+<body>
+<div id="frame"></div>
+<div id="switcher">
+  <button onclick="cycle(-1)" aria-label="Previous variant">&#8249;</button>
+  <span id="swlabel"></span>
+  <button onclick="cycle(1)" aria-label="Next variant">&#8250;</button>
+  <button id="swchoose" onclick="choose()"></button>
+</div>
+<script>
+"use strict";
+
+/* ================= sample data (PROTOTYPE — wipe me) ================= */
+
+var PROVIDERS = {
+  "obsidian-work": { name: "Work Vault", app: "Obsidian", color: "#8b5cf6" },
+  "nextcloud":     { name: "Nextcloud Files", app: "Nextcloud", color: "#0284c7" },
+  "todoist":       { name: "Todoist", app: "Todoist", color: "#db4d2f" }
+};
+
+var CATS = [
+  { name: "Projects",  color: "var(--c-projects)" },
+  { name: "Areas",     color: "var(--c-areas)" },
+  { name: "Resources", color: "var(--c-resources)" },
+  { name: "Archives",  color: "var(--c-archives)" }
+];
+
+var NOTE_PLAN = "## Flights\n\nBook by **Friday**.\n\n- [x] Set trip budget\n- [ ] Compare prices\n\nSeating chart: ![[seating-chart.png]]\n\nRelated: [[Budget 2026]]";
+var NOTE_HOTEL = "Three options near the venue.\n\n- Riverside Hotel — $140 / night\n- Hotel Aurél — $165 / night\n- Capsule Nine — $95 / night (no window)";
+var NOTE_BRIEF = "## Goals\n\n- Modernize the marketing site\n- Keep the **docs** area untouched\n\nDeadline: mid-January. Related: [[Team Calendar]].";
+var NOTE_WORKOUT = "## This week\n\n- Mon: 5k run\n- Wed: strength\n\nGoal: three sessions per week. Related: [[Training Plan 2027]].";
+var NOTE_PANTRY = "Staples live here.\n\n- Olive oil\n- Rice\n- [ ] Restock coffee beans";
+
+var ENTITIES = [
+  {
+    path: "Projects/Travel",
+    providers: ["obsidian-work", "nextcloud"],
+    files: [
+      { title: "ticket.pdf", rel: "Flights/ticket.pdf", provider: "nextcloud", meta: "128 KB · PDF · Nov 30", href: "https://example.com/nextcloud/Flights/ticket.pdf" },
+      { title: "itinerary.pdf", rel: "Flights/itinerary.pdf", provider: "nextcloud", meta: "64 KB · PDF · Dec 1", href: "https://example.com/nextcloud/Flights/itinerary.pdf" }
+    ],
+    notes: [
+      { title: "Travel Plan", rel: "Travel/Plan.md", provider: "obsidian-work", href: "https://example.com/obsidian/Travel/Plan.md", body: NOTE_PLAN },
+      { title: "Hotel shortlist", rel: "Travel/Hotel.md", provider: "obsidian-work", href: "https://example.com/obsidian/Travel/Hotel.md", body: NOTE_HOTEL }
+    ],
+    tasks: [
+      { list: "Preparation", provider: "obsidian-work", items: [
+        { title: "Book flights", done: false, due: "Dec 10", children: [
+          { title: "Compare prices", done: true },
+          { title: "Book seats", done: false, due: "Dec 10" }
+        ]},
+        { title: "Book hotel", done: false, due: "Dec 14" },
+        { title: "Renew passport", done: true }
+      ]}
+    ]
+  },
+  {
+    path: "Projects/Website Redesign",
+    providers: ["obsidian-work", "todoist"],
+    notes: [
+      { title: "Design brief", rel: "Web/Design brief.md", provider: "obsidian-work", href: "https://example.com/obsidian/Web/Design brief.md", body: NOTE_BRIEF }
+    ],
+    failed: { provider: "todoist", part: "tasks" },
+    retryTasks: [
+      { list: "Sprint tasks", provider: "todoist", items: [
+        { title: "Ship hero section", done: false, due: "Dec 12" },
+        { title: "Review copy", done: true },
+        { title: "Fix mobile nav", done: false, due: "Dec 9", overdue: true, children: [
+          { title: "Test on iOS", done: false },
+          { title: "Test on Android", done: false }
+        ]}
+      ]}
+    ]
+  },
+  { path: "Projects/Gym Membership", providers: ["nextcloud"], empty: true },
+  {
+    path: "Areas/Health",
+    providers: ["obsidian-work"],
+    notes: [
+      { title: "Workout log", rel: "Health/Workout log.md", provider: "obsidian-work", href: "https://example.com/obsidian/Health/Workout log.md", body: NOTE_WORKOUT },
+      { title: "Medication schedule", rel: "Health/Medication.md", provider: "obsidian-work", absent: true }
+    ],
+    tasks: [
+      { list: "Weekly", provider: "obsidian-work", items: [
+        { title: "Strength session", done: false, due: "Dec 9" },
+        { title: "5k run", done: false, due: "Dec 11" },
+        { title: "Physio check-in", done: true }
+      ]}
+    ]
+  },
+  {
+    path: "Resources/Recipes",
+    providers: ["nextcloud", "obsidian-work"],
+    files: [
+      { title: "sourdough.pdf", rel: "Bread/sourdough.pdf", provider: "nextcloud", meta: "2.1 MB · PDF · Aug 2026", href: "https://example.com/nextcloud/Bread/sourdough.pdf" },
+      { title: "pasta.pdf", rel: "Pasta/pasta.pdf", provider: "nextcloud", meta: "1.4 MB · PDF · May 2026", href: "https://example.com/nextcloud/Pasta/pasta.pdf" }
+    ],
+    notes: [
+      { title: "Pantry notes", rel: "Pantry/Pantry.md", provider: "obsidian-work", href: "https://example.com/obsidian/Pantry/Pantry.md", body: NOTE_PANTRY }
+    ]
+  },
+  {
+    path: "Archives/2025 Taxes",
+    providers: ["nextcloud"],
+    files: [
+      { title: "return-2025.pdf", rel: "2025/return-2025.pdf", provider: "nextcloud", meta: "890 KB · PDF · Apr 2026", href: "https://example.com/nextcloud/2025/return-2025.pdf" },
+      { title: "receipts.zip", rel: "2025/receipts.zip", provider: "nextcloud", meta: "12 MB · ZIP · Apr 2026", href: "https://example.com/nextcloud/2025/receipts.zip" }
+    ]
+  }
+];
+
+ENTITIES.forEach(function (e) {
+  var i = e.path.indexOf("/");
+  e.category = e.path.slice(0, i);
+  e.name = e.path.slice(i + 1);
+});
+
+/* ================= state (in memory only) ================= */
+
+/* per-variant read simulation: each variant demos loading/failure/retry on its own
+   (the product has no cache, so re-opening really does re-read) */
+var stateA = { seen: new Set(), retrying: new Set(), retryDone: new Set() };
+var stateB = { seen: new Set(), retrying: new Set(), retryDone: new Set() };
+var stateC = { seen: new Set(), retrying: new Set(), retryDone: new Set() };
+function st() { return current === "B" ? stateB : current === "C" ? stateC : stateA; }
+
+var vA = { sel: "Projects/Travel", note: null };
+var catOpenA = new Set(CATS.map(function (c) { return c.name; }));
+var vB = { open: null, note: null };
+var vC = { q: "", cats: new Set(), open: null, sel: null, note: null };
+
+/* ================= helpers ================= */
+
+function $(sel, el) { return (el || document).querySelector(sel); }
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" }[c];
+  });
+}
+
+function catColor(name) {
+  for (var i = 0; i < CATS.length; i++) if (CATS[i].name === name) return CATS[i].color;
+  return "var(--muted)";
+}
+
+function byCat(c) { return ENTITIES.filter(function (e) { return e.category === c; }); }
+
+function pdot(id) {
+  var p = PROVIDERS[id];
+  return "<span class=\"pdot\" style=\"background:" + p.color + "\" title=\"" + esc(p.name) + " (" + esc(p.app) + ")\"></span>";
+}
+
+function pdots(ids) {
+  return "<span class=\"pdots\">" + ids.map(pdot).join("") + "</span>";
+}
+
+function md(src) {
+  return src.split(/\n{2,}/).map(function (block) {
+    var b = esc(block)
+      .replace(/^## (.*)$/gm, "<div class='h2'>$1</div>")
+      .replace(/^# (.*)$/gm, "<div class='h1'>$1</div>")
+      .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
+      .replace(/!\[\[(.+?)\]\]/g, "<span class='embed'>📎 $1</span>")
+      .replace(/\[\[(.+?)\]\]/g, "<span class='wikilink'>$1</span>")
+      .replace(/^- \[x\] (.*)$/gm, "<div class='mt'>☑ $1</div>")
+      .replace(/^- \[ \] (.*)$/gm, "<div class='mt'>☐ $1</div>")
+      .replace(/^- (.*)$/gm, "<div class='ml'>• $1</div>")
+      .replace(/\n/g, "<br>");
+    return "<div class='mdp'>" + b + "</div>";
+  }).join("");
+}
+
+function taskHTML(t, depth) {
+  var box = t.done ? "☑" : "☐";
+  var due = t.due ? "<span class=\"due" + (t.overdue ? " overdue" : "") + "\">" + esc(t.due) + "</span>" : "";
+  var src = t.href ? "<a class=\"src\" href=\"" + t.href + "\" target=\"_blank\" rel=\"noopener\">source ↗</a>" : "";
+  var html = "<div class=\"task\" style=\"padding-left:" + (depth * 16) + "px\">" +
+    "<span class=\"tbox" + (t.done ? " done" : "") + "\">" + box + "</span>" +
+    "<span class=\"ttitle" + (t.done ? " done" : "") + "\">" + esc(t.title) + "</span>" + due + src + "</div>";
+  (t.children || []).forEach(function (c) { html += taskHTML(c, depth + 1); });
+  return html;
+}
+
+function taskListHTML(list) {
+  return "<div class=\"tlist\"><div class=\"tlisthead\">" + esc(list.list) + " " + pdot(list.provider) + "</div>" +
+    list.items.map(function (t) { return taskHTML(t, 0); }).join("") + "</div>";
+}
+
+function fileRow(f) {
+  return "<div class=\"row\"><span class=\"glyph\">📄</span>" +
+    "<div class=\"grow\"><div class=\"t\">" + esc(f.title) + "</div>" +
+    "<div class=\"sub\">" + esc(f.rel) + (f.meta ? " · " + esc(f.meta) : "") + "</div></div>" +
+    pdot(f.provider) +
+    "<a class=\"open\" href=\"" + f.href + "\" target=\"_blank\" rel=\"noopener\">Open in " + esc(PROVIDERS[f.provider].app) + " ↗</a></div>";
+}
+
+function noteRow(n, i, path) {
+  if (n.absent) {
+    return "<div class=\"row gone\"><span class=\"glyph\">📝</span>" +
+      "<div class=\"grow\"><div class=\"t\">" + esc(n.title) + "</div>" +
+      "<div class=\"sub\">" + esc(n.rel) + " · " + esc(PROVIDERS[n.provider].name) + " confirms this note is gone</div></div>" +
+      "<span class=\"badge gone\">no longer available</span></div>";
+  }
+  return "<div class=\"row click\" onclick=\"openNote('" + path + "'," + i + ")\"><span class=\"glyph\">📝</span>" +
+    "<div class=\"grow\"><div class=\"t\">" + esc(n.title) + "</div>" +
+    "<div class=\"sub\">" + esc(n.rel) + "</div></div>" + pdot(n.provider) +
+    "<a class=\"open\" href=\"" + n.href + "\" target=\"_blank\" rel=\"noopener\" onclick=\"event.stopPropagation()\">Open in " + esc(PROVIDERS[n.provider].app) + " ↗</a></div>";
+}
+
+function errorBlock(providerId, part, path) {
+  var busy = st().retrying.has(path);
+  return "<div class=\"err\"><div>⚠ <b>" + esc(PROVIDERS[providerId].name) + "</b>: the " + esc(part) +
+    " read failed. Other results are still shown.</div>" +
+    "<button onclick=\"retryRead('" + path + "')\"" + (busy ? " disabled" : "") + ">" +
+    (busy ? "Reading…" : "Retry") + "</button></div>";
+}
+
+function entityTasks(ent) {
+  var tasks = (ent.tasks || []).slice();
+  if (st().retryDone.has(ent.path)) tasks = tasks.concat(ent.retryTasks || []);
+  return tasks;
+}
+
+function taskReadFailed(ent) {
+  return !!(ent.failed && !st().retryDone.has(ent.path));
+}
+
+/* content sections grouped by type (variants A and C) */
+function typeSections(ent) {
+  var html = "";
+  if ((ent.files || []).length) {
+    html += "<section><h3>Files · " + ent.files.length + "</h3>" + ent.files.map(fileRow).join("") + "</section>";
+  }
+  if ((ent.notes || []).length) {
+    html += "<section><h3>Notes · " + ent.notes.length + "</h3>" +
+      ent.notes.map(function (n, i) { return noteRow(n, i, ent.path); }).join("") + "</section>";
+  }
+  if (taskReadFailed(ent)) {
+    html += "<section><h3>Tasks</h3>" + errorBlock(ent.failed.provider, ent.failed.part, ent.path) + "</section>";
+  }
+  var tasks = entityTasks(ent);
+  if (tasks.length) {
+    html += "<section><h3>Tasks · " + tasks.length + " list" + (tasks.length > 1 ? "s" : "") + "</h3>" +
+      tasks.map(taskListHTML).join("") + "</section>";
+  }
+  if (!html) html = emptyMsg();
+  return html;
+}
+
+function emptyMsg() {
+  return "<div class=\"empty\">This entity is empty.<div class=\"sub2\">Every provider confirms there is nothing here yet.</div></div>";
+}
+
+function skeletonHTML(n) {
+  var h = "";
+  for (var i = 0; i < n; i++) h += "<div class=\"skel\" style=\"width:" + (58 + ((i * 17) % 37)) + "%\"></div>";
+  return h;
+}
+
+/* first open of an entity simulates the on-demand contents read */
+function firstLoad(path, rerender) {
+  var s = st();
+  if (s.seen.has(path)) return false;
+  s.seen.add(path);
+  setTimeout(rerender, 700);
+  return true;
+}
+
+function retryRead(path) {
+  var s = st();
+  if (s.retrying.has(path) || s.retryDone.has(path)) return;
+  s.retrying.add(path);
+  render();
+  setTimeout(function () { s.retrying.delete(path); s.retryDone.add(path); render(); }, 900);
+}
+
+/* ================= Variant A — category tree ================= */
+
+function selectA(path) { vA.sel = path; vA.note = null; renderA(); }
+function toggleCatA(name) {
+  if (catOpenA.has(name)) catOpenA.delete(name); else catOpenA.add(name);
+  renderA();
+}
+function entOf(path) {
+  return ENTITIES.filter(function (e) { return e.path === path; })[0];
+}
+
+/* note rows are shared by all variants; open the note in the variant being viewed */
+function openNote(path, i) {
+  if (current === "B") { vB.open = path; vB.note = i; renderB(); }
+  else if (current === "C") { vC.sel = path; vC.note = i; renderC(); }
+  else { vA.sel = path; vA.note = i; renderA(); }
+}
+function closeNote() {
+  if (current === "C") { vC.note = null; renderC(); }
+  else { vA.note = null; renderA(); }
+}
+
+function noteOverlay(ent, n) {
+  var head = "<div class=\"head\"><span class=\"glyph\">📝</span><b>" + esc(n.title) + "</b>" + pdot(n.provider) +
+    "<span class=\"sub\">" + esc(n.rel) + "</span>" +
+    (n.absent ? "" : "<a class=\"open\" href=\"" + n.href + "\" target=\"_blank\" rel=\"noopener\">Open in " + esc(PROVIDERS[n.provider].app) + " ↗</a>") +
+    "<button class=\"x\" onclick=\"closeNote()\">✕</button></div>";
+  var body = n.absent
+    ? "<div class=\"empty\">" + esc(PROVIDERS[n.provider].name) + " confirms this note is no longer available.</div>"
+    : "<div class=\"md\">" + md(n.body) + "</div>";
+  return "<div class=\"overlay\" onclick=\"if(event.target===this)closeNote()\"><div class=\"sheet\">" + head +
+    "<div class=\"body\">" + body + "</div></div></div>";
+}
+
+function renderA() {
+  var f = $("#frame");
+  var ent = ENTITIES.filter(function (e) { return e.path === vA.sel; })[0];
+  var loading = !stateA.seen.has(ent.path) && firstLoad(ent.path, render);
+
+  var side = "<div class=\"side\"><div class=\"brand\">PARA</div>" +
+    CATS.map(function (c) {
+      var open = catOpenA.has(c.name);
+      return "<div class=\"cat\" onclick=\"toggleCatA('" + c.name + "')\"><span class=\"cdot\" style=\"background:" + c.color + "\"></span>" +
+        c.name + "<span class=\"chev\">" + (open ? "▾" : "▸") + "</span></div>" +
+        (open ? byCat(c.name).map(function (e) {
+          return "<div class=\"ent" + (e.path === vA.sel ? " sel" : "") + "\" onclick=\"selectA('" + e.path + "')\">" +
+            "<span class=\"ename\">" + esc(e.name) + "</span>" + pdots(e.providers) + "</div>";
+        }).join("") : "");
+    }).join("") +
+    "<div class=\"sidefoot\">Dots show which Source Apps contribute to each entity.</div></div>";
+
+  var main;
+  if (loading) {
+    main = "<div class=\"crumb\">" + ent.category + " / <b>" + esc(ent.name) + "</b></div>" +
+      "<div class=\"enthead\"><h2>" + esc(ent.name) + "</h2></div>" +
+      "<div style=\"margin-top:20px\">" + skeletonHTML(7) + "</div>";
+  } else {
+    main = "<div class=\"crumb\">" + ent.category + " / <b>" + esc(ent.name) + "</b></div>" +
+      "<div class=\"enthead\"><h2>" + esc(ent.name) + "</h2>" + pdots(ent.providers) + "</div>" +
+      "<div class=\"provline\">" + ent.providers.map(function (id) {
+        return "<span class=\"provchip\">" + pdot(id) + " " + esc(PROVIDERS[id].name) + "</span>";
+      }).join("") + "</div>" +
+      (ent.empty ? "<div style=\"margin-top:18px\">" + emptyMsg() + "</div>" : typeSections(ent));
+  }
+
+  f.innerHTML = "<div class=\"va\">" + side + "<div class=\"main\">" + main + "</div></div>" +
+    (vA.note != null && !loading ? noteOverlay(ent, ent.notes[vA.note]) : "");
+}
+
+/* ================= Variant B — board ================= */
+
+function openB(path) { vB.open = path; vB.note = null; renderB(); }
+function closeB() { vB.open = null; vB.note = null; renderB(); }
+function openNoteB(i) { vB.note = i; renderB(); }
+function backB() { vB.note = null; renderB(); }
+
+function providerGroups(ent) {
+  var groups = {};
+  function g(id) { if (!groups[id]) groups[id] = { files: [], notes: [], tasks: [] }; return groups[id]; }
+  (ent.files || []).forEach(function (x) { g(x.provider).files.push(x); });
+  (ent.notes || []).forEach(function (x) { g(x.provider).notes.push(x); });
+  entityTasks(ent).forEach(function (x) { g(x.provider).tasks.push(x); });
+  if (ent.failed && !st().retryDone.has(ent.path)) g(ent.failed.provider); // keep failed provider visible
+
+  return Object.keys(groups).map(function (pid) {
+    var grp = groups[pid];
+    var inner = "";
+    if (grp.files.length) inner += "<h5>Files</h5>" + grp.files.map(fileRow).join("");
+    if (grp.notes.length) inner += "<h5>Notes</h5>" + grp.notes.map(function (n) {
+      return noteRow(n, ent.notes.indexOf(n), ent.path);
+    }).join("");
+    if (grp.tasks.length) inner += "<h5>Tasks</h5>" + grp.tasks.map(taskListHTML).join("");
+    if (ent.failed && ent.failed.provider === pid && !st().retryDone.has(ent.path)) {
+      inner += "<h5>Tasks</h5>" + errorBlock(ent.failed.provider, ent.failed.part, ent.path);
+    }
+    if (!inner) inner = "<div class=\"sub\" style=\"color:var(--muted);font-size:12px\">Nothing of this type here.</div>";
+    return "<div class=\"pgroup\"><div class=\"pghead\">" + pdot(pid) + " <b>" + esc(PROVIDERS[pid].name) +
+      "</b> <span class=\"badge\">" + esc(PROVIDERS[pid].app) + "</span></div>" + inner + "</div>";
+  }).join("");
+}
+
+function noteViewB(ent, n) {
+  if (n.absent) {
+    return "<div class=\"phead2\"><button onclick=\"backB()\">← Back</button></div>" +
+      "<div class=\"empty\">" + esc(PROVIDERS[n.provider].name) + " confirms this note is no longer available.</div>";
+  }
+  return "<div class=\"phead2\"><button onclick=\"backB()\">← Back</button>" +
+    "<a class=\"open\" href=\"" + n.href + "\" target=\"_blank\" rel=\"noopener\">Open in " + esc(PROVIDERS[n.provider].app) + " ↗</a></div>" +
+    "<h4 class=\"ntitle\">" + esc(n.title) + "</h4>" +
+    "<div class=\"sub\" style=\"color:var(--muted);font-size:12px;margin-bottom:8px\">" + esc(n.rel) + "</div>" +
+    "<div class=\"md\">" + md(n.body) + "</div>";
+}
+
+function renderB() {
+  var f = $("#frame");
+  var cols = CATS.map(function (c) {
+    return "<div class=\"col\"><h4><span class=\"cdot\" style=\"background:" + c.color + "\"></span>" + c.name + "</h4>" +
+      "<div class=\"cards\">" + byCat(c.name).map(function (e) {
+        return "<div class=\"card" + (vB.open === e.path ? " sel" : "") + "\" onclick=\"openB('" + e.path + "')\">" +
+          "<div class=\"cname\">" + esc(e.name) + "</div>" +
+          "<div class=\"cmeta\">" + pdots(e.providers) + (e.empty ? "<span class=\"badge\">empty</span>" : "") + "</div></div>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  var drawer = "";
+  if (vB.open) {
+    var ent = ENTITIES.filter(function (e) { return e.path === vB.open; })[0];
+    var loading = !stateB.seen.has(ent.path) && firstLoad(ent.path, render);
+    var body;
+    if (loading) body = "<div style=\"margin-top:14px\">" + skeletonHTML(8) + "</div>";
+    else if (ent.empty) body = emptyMsg();
+    else if (vB.note != null) body = noteViewB(ent, ent.notes[vB.note]);
+    else body = providerGroups(ent);
+
+    drawer = "<div class=\"drawer\" onclick=\"if(event.target===this)closeB()\"><div class=\"panel\">" +
+      "<div class=\"phead\"><button onclick=\"closeB()\">✕</button><div><div class=\"crumb\">" + ent.category + "</div>" +
+      "<h3>" + esc(ent.name) + "</h3></div></div>" + body + "</div></div>";
+  }
+
+  f.innerHTML = "<div class=\"vb\"><div class=\"topbar\"><b>PARA</b>" +
+    "<span class=\"muted2\">Four categories · same-named entities merge across Source Apps · click a card to open</span></div>" +
+    "<div class=\"cols\">" + cols + "</div></div>" + drawer;
+}
+
+/* ================= Variant C — search-first list ================= */
+
+function toggleC(path) {
+  vC.open = vC.open === path ? null : path;
+  vC.note = null;
+  renderC();
+}
+function toggleCatC(name) {
+  if (vC.cats.has(name)) vC.cats.delete(name); else vC.cats.add(name);
+  renderC();
+}
+function clearC() { vC.q = ""; vC.cats.clear(); renderC(true); }
+function searchC(value) { vC.q = value; renderC(true); }
+
+function renderC(keepFocus) {
+  var f = $("#frame");
+  var q = vC.q.trim().toLowerCase();
+  var visible = ENTITIES.filter(function (e) {
+    return (!q || e.name.toLowerCase().indexOf(q) !== -1) &&
+      (vC.cats.size === 0 || vC.cats.has(e.category));
+  });
+
+  var rows = visible.map(function (e) {
+    var expanded = vC.open === e.path;
+    var loading = expanded && !stateC.seen.has(e.path) && firstLoad(e.path, render);
+    var body = "";
+    if (expanded) {
+      if (loading) body = skeletonHTML(4);
+      else if (e.empty) body = emptyMsg();
+      else {
+        body = "<div class=\"merge\">Merged from: " + e.providers.map(function (id) {
+          return esc(PROVIDERS[id].name) + " (" + esc(PROVIDERS[id].app) + ")";
+        }).join(" · ") + "</div>" + typeSections(e);
+      }
+    }
+    return "<div class=\"erow\"><div class=\"ehead\" onclick=\"toggleC('" + e.path + "')\">" +
+      "<span class=\"cdot\" style=\"background:" + catColor(e.category) + "\"></span>" +
+      "<b>" + esc(e.name) + "</b><span class=\"badge\">" + e.category + "</span>" +
+      "<span class=\"grow\"></span>" + pdots(e.providers) +
+      "<span class=\"chev\">" + (expanded ? "▾" : "▸") + "</span></div>" +
+      (expanded ? "<div class=\"ebody\">" + body + "</div>" : "") + "</div>";
+  }).join("");
+
+  if (q && visible.length === 0) {
+    rows = "<div class=\"empty\">No entities match “" + esc(vC.q) + "”." +
+      "<div class=\"sub2\">V1 searches entity names only. Searching inside files, notes, and tasks would need deeper reads — an open question this prototype should settle.</div></div>";
+  }
+
+  var chips = CATS.map(function (c) {
+    return "<span class=\"chip" + (vC.cats.has(c.name) ? " on" : "") + "\" onclick=\"toggleCatC('" + c.name + "')\">" + c.name + "</span>";
+  }).join("") + "<span class=\"chip ghost\" onclick=\"clearC()\">All</span>";
+
+  var overlay = "";
+  if (vC.note != null && vC.sel) {
+    var oent = entOf(vC.sel);
+    if (oent) overlay = noteOverlay(oent, oent.notes[vC.note]);
+  }
+
+  f.innerHTML = "<div class=\"vc\"><div class=\"top\">" +
+    "<input class=\"search\" placeholder=\"Find a PARA entity…\" value=\"" + esc(vC.q) + "\" oninput=\"searchC(this.value)\">" +
+    "<div class=\"chips\">" + chips + "</div></div>" +
+    "<div class=\"rows\">" + rows + "</div></div>" + overlay;
+
+  if (keepFocus) {
+    var inp = f.querySelector(".search");
+    if (inp) { inp.focus(); var v = inp.value; inp.value = ""; inp.value = v; }
+  }
+}
+
+/* ================= switcher ================= */
+
+var NAMES = { A: "Category tree", B: "Board", C: "Search-first list" };
+var KEYS = ["A", "B", "C"];
+var current = "A";
+var chosen = false;
+
+(function init() {
+  try {
+    var p = new URLSearchParams(location.search).get("variant");
+    if (KEYS.indexOf(p) !== -1) current = p;
+  } catch (e) { /* file:// — ignore */ }
+})();
+
+function setVariant(v) {
+  current = v;
+  try { history.replaceState(null, "", "?variant=" + v); } catch (e) { /* ignore */ }
+  render();
+}
+
+function cycle(d) {
+  var i = (KEYS.indexOf(current) + d + KEYS.length) % KEYS.length;
+  setVariant(KEYS[i]);
+}
+
+function render() {
+  if (current === "A") renderA();
+  else if (current === "B") renderB();
+  else renderC();
+  $("#swlabel").textContent = current + " · " + NAMES[current];
+  var btn = $("#swchoose");
+  btn.textContent = chosen ? "Chosen ✓" : "Use " + current;
+  btn.disabled = chosen;
+}
+
+function choose() {
+  if (chosen) return;
+  var oc = window.openchamber;
+  if (!oc || typeof oc.submit !== "function") return;
+  chosen = true;
+  render();
+  oc.submit({ variant: current, name: NAMES[current] }, "Chose " + current + " — " + NAMES[current]);
+}
+
+document.addEventListener("keydown", function (e) {
+  var t = e.target;
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+  if (e.key === "ArrowLeft") cycle(-1);
+  if (e.key === "ArrowRight") cycle(1);
+});
+
+render();
+</script>
+</body>
+</html>
