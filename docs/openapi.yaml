@@ -1,0 +1,466 @@
+openapi: 3.2.0
+info:
+  title: PARA Dashboard REST API
+  version: 1.0.0
+  description: |
+    Read-only API for the personal PARA dashboard. Each request reads current
+    data; the backend does not fill gaps from earlier reads. A Provider read has
+    a 15-second timeout. Responses use `Cache-Control: no-store`.
+
+    Within `/api/v1`, clients may rely on documented routes, required fields,
+    field types, enum values, and behavior. Clients must ignore unknown response
+    fields. Breaking changes require a new major URL.
+
+    The API supplies origin-relative links. Clients use them unchanged. An
+    entity's identity is its category and `entityRef`, which encodes its
+    normalized name: NFC, full Unicode case folding, trimming and collapsing
+    Unicode whitespace to single ASCII spaces, then NFC again. Renaming or
+    recategorizing an entity can change its URL. An item is identified by this
+    entity identity plus Provider ID, item type, and exact relative path.
+
+    Each URL segment derived from a normalized name, Provider ID, or relative
+    path segment uses this canonical encoding: leave `[A-Za-z0-9._-]+` as-is
+    except `.` and `..`; otherwise use `~` followed by unpadded base64url of the
+    exact UTF-8 bytes. The prefix is reserved, so a raw value starting with `~`
+    also uses the encoded form. For a relative path, split on `/` and encode
+    every segment separately, preserving the separators. The JSON `relativePath`
+    field always contains the original, unencoded path. Query `providerId`
+    takes the original Provider ID with normal URL query escaping.
+servers:
+  - url: /api/v1
+paths:
+  /entities:
+    get:
+      operationId: listEntities
+      summary: List entities across all four PARA categories
+      description: |
+        Stream one result per selected Provider. Merge contributions by
+        `(category, entityRef)`; when names differ, take the name from the
+        lowest contributing Provider ID, comparing Unicode code points. No
+        item counts, item metadata, or note bodies are read. Retry by passing
+        `providerId`, then replace that Provider's previous contribution with
+        the retry outcome. Other current contributions stay visible.
+      parameters:
+        - $ref: '#/components/parameters/ProviderFilter'
+      responses:
+        '200':
+          description: |
+            A `start` line, one `provider` line per selected Provider in
+            completion order, and an `end` line. `success` means there were no
+            Provider errors, including when no Providers are selected or all
+            lists are empty. `failed` means every selected Provider failed.
+            `partial` covers any other combination with errors. This route
+            never emits `absent`.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/x-ndjson:
+              itemSchema:
+                oneOf:
+                  - $ref: '#/components/schemas/StreamStart'
+                  - $ref: '#/components/schemas/EntityListResult'
+                  - $ref: '#/components/schemas/ListEnd'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          $ref: '#/components/responses/UnknownProvider'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /{category}/{entityRef}:
+    get:
+      operationId: readEntity
+      summary: Read the files, note metadata, and task lists of one entity
+      description: |
+        By default reads every configured Provider, including those that did
+        not list this entity. Does not read note bodies or file contents.
+        Retry by passing `providerId`, then replace that Provider's previous
+        contribution with the retry outcome. Other current contributions stay
+        visible. An `absent` filtered response applies only to that Provider.
+      parameters:
+        - $ref: '#/components/parameters/Category'
+        - $ref: '#/components/parameters/EntityRef'
+        - $ref: '#/components/parameters/ProviderFilter'
+      responses:
+        '200':
+          description: |
+            A `start` line, one `provider` line per selected Provider in
+            completion order, and an `end` line. `failed` means every selected
+            Provider failed (at least one was selected). Otherwise, any
+            Provider errors mean `partial`, including when every other
+            Provider confirmed absence. With no errors, the outcome is
+            `success` if any Provider reported the entity (even if empty) or
+            `absent` if all confirmed absence or there are no Providers.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/x-ndjson:
+              itemSchema:
+                oneOf:
+                  - $ref: '#/components/schemas/StreamStart'
+                  - $ref: '#/components/schemas/EntityContentsResult'
+                  - $ref: '#/components/schemas/ContentsEnd'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          $ref: '#/components/responses/UnknownProvider'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /{category}/{entityRef}/notes/{providerId}/{relativePath}:
+    get:
+      operationId: readNoteBody
+      summary: Read one note's Obsidian Markdown
+      description: |
+        Reads only the owning Provider. `relativePath` captures the entire
+        remaining path, including separators. OpenAPI clients should follow the
+        supplied `bodyUrl` directly rather than substitute the path parameter
+        with a generator that percent-encodes separators.
+      parameters:
+        - $ref: '#/components/parameters/Category'
+        - $ref: '#/components/parameters/EntityRef'
+        - name: providerId
+          in: path
+          required: true
+          description: Canonically encoded Provider ID segment.
+          schema:
+            type: string
+            minLength: 1
+        - name: relativePath
+          in: path
+          required: true
+          description: One or more slash-delimited, canonically encoded path segments.
+          schema:
+            type: string
+            minLength: 1
+          example: Flights/Checklist.md
+      responses:
+        '200':
+          description: Note found. An empty Markdown string is a valid body.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NoteBody'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          description: The Provider is unknown (`provider_not_found`) or confirmed the note is absent (`note_not_found`).
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: The Provider read failed (`provider_read_failed`) or violated the Provider contract (`provider_contract_error`).
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: The configured Provider is unavailable (`provider_unavailable`).
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '504':
+          description: The Provider read timed out (`provider_timeout`).
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  parameters:
+    Category:
+      name: category
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Category'
+    EntityRef:
+      name: entityRef
+      in: path
+      required: true
+      description: Canonically encoded normalized entity name. Use the server's value unchanged.
+      schema:
+        type: string
+        minLength: 1
+    ProviderFilter:
+      name: providerId
+      in: query
+      required: false
+      description: |
+        Restrict the read to one configured Provider. Omit to read all
+        configured Providers. An empty or repeated value is invalid.
+      schema:
+        type: string
+        minLength: 1
+  headers:
+    NoStore:
+      required: true
+      schema:
+        type: string
+        const: no-store
+  responses:
+    InvalidRequest:
+      description: Invalid route parameter or Provider filter (`invalid_request`).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    UnknownProvider:
+      description: Provider filter matches no configured Provider (`provider_not_found`).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InternalError:
+      description: Unexpected dashboard failure before the response begins (`internal_error`).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Category:
+      type: string
+      enum: [projects, areas, resources, archives]
+    Provider:
+      type: object
+      required: [id, displayName]
+      properties:
+        id: {type: string, minLength: 1}
+        displayName: {type: string, minLength: 1}
+        sourceAppName:
+          type: string
+          minLength: 1
+          description: Omitted when unknown, for example when the plugin cannot load.
+    StreamStart:
+      type: object
+      description: |
+        First UTF-8 JSON line, sent before waiting for Provider results. Each
+        line ends with LF and is flushed as available. A Provider listed here
+        is pending until its result arrives. If the stream ends without `end`,
+        treat the read as interrupted, retain current results that arrived, and
+        do not infer missing Providers' results or dashboard-wide absence.
+      required: [type, providers]
+      properties:
+        type: {const: start}
+        providers:
+          type: array
+          description: Unique selected Providers, including unavailable ones.
+          items:
+            $ref: '#/components/schemas/Provider'
+    EntityListResult:
+      type: object
+      required: [type, providerId, status, entities, errors]
+      properties:
+        type: {const: provider}
+        providerId: {type: string, minLength: 1}
+        status:
+          type: string
+          enum: [success, partial, failed]
+          description: |
+            `success` has no errors. `partial` includes only the usable portion
+            of the enumeration and at least one error. `failed` has at least one
+            error and no usable enumeration, so `entities` is empty.
+        entities:
+          type: array
+          items:
+            $ref: '#/components/schemas/Entity'
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/ListError'
+    Entity:
+      type: object
+      required: [category, entityRef, name, contentsUrl]
+      properties:
+        category:
+          $ref: '#/components/schemas/Category'
+        entityRef: {type: string, minLength: 1}
+        name:
+          type: string
+          minLength: 1
+          description: The contributing Provider's original display spelling.
+        contentsUrl: {$ref: '#/components/schemas/ApiLink'}
+    EntityContentsResult:
+      type: object
+      required: [type, providerId, status, files, notes, taskLists, errors]
+      properties:
+        type: {const: provider}
+        providerId: {type: string, minLength: 1}
+        status:
+          type: string
+          enum: [success, partial, failed, absent]
+          description: |
+            `success` confirms presence and has no errors; the content arrays
+            can all be empty. `absent` confirms absence and has no data or
+            errors. `partial` confirms presence and has some usable portion
+            of the read along with at least one scoped error. `failed` has
+            at least one error, empty content arrays, and does not establish
+            presence or absence. Unsupported content kinds have empty arrays.
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/File'
+        notes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Note'
+        taskLists:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaskList'
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/ContentsError'
+    ListEnd:
+      type: object
+      required: [type, status]
+      properties:
+        type: {const: end}
+        status: {type: string, enum: [success, partial, failed]}
+    ContentsEnd:
+      type: object
+      required: [type, status]
+      properties:
+        type: {const: end}
+        status: {type: string, enum: [success, partial, failed, absent]}
+    ProviderErrorCode:
+      type: string
+      enum: [provider_unavailable, provider_timeout, provider_read_failed, provider_contract_error]
+    ListError:
+      type: object
+      required: [code, message]
+      properties:
+        code: {$ref: '#/components/schemas/ProviderErrorCode'}
+        message: {$ref: '#/components/schemas/ErrorMessage'}
+        entity:
+          type: object
+          description: Affected logical address when an enumeration error is isolated to one entity.
+          required: [category, entityRef]
+          properties:
+            category: {$ref: '#/components/schemas/Category'}
+            entityRef: {type: string, minLength: 1}
+    ContentsError:
+      type: object
+      required: [code, message]
+      properties:
+        code: {$ref: '#/components/schemas/ProviderErrorCode'}
+        message: {$ref: '#/components/schemas/ErrorMessage'}
+        section:
+          type: string
+          enum: [files, notes, tasks]
+          description: Absent for a whole-read error; required for partial results.
+    ErrorMessage:
+      type: string
+      minLength: 1
+      description: Safe human-readable explanation; never raw exceptions, credentials, or Provider settings.
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type: {type: string, const: 'about:blank'}
+        title:
+          type: string
+          description: Standard title of the HTTP status.
+        status:
+          type: integer
+          enum: [400, 404, 500, 502, 503, 504]
+          description: Same as the HTTP response status.
+        code:
+          type: string
+          enum: [invalid_request, provider_not_found, note_not_found, provider_read_failed, provider_contract_error, provider_unavailable, provider_timeout, internal_error]
+        detail: {$ref: '#/components/schemas/ErrorMessage'}
+    ApiLink:
+      type: string
+      format: uri-reference
+      pattern: '^/api/v1/'
+      description: Origin-relative dashboard API URL, without a Provider filter.
+    SourceUrl:
+      type: string
+      format: uri
+      description: Absolute link to open in the Source App, which may use an app-specific URI scheme.
+    Item:
+      type: object
+      required: [title, relativePath]
+      properties:
+        title: {type: string}
+        relativePath:
+          type: string
+          minLength: 1
+          description: Exact Provider-supplied relative path. Item type and Provider are implied by the enclosing array and result.
+        sourceUrl: {$ref: '#/components/schemas/SourceUrl'}
+        createdAt: {type: string, format: date-time, description: Creation time in the Source App when known.}
+        lastModifiedAt: {type: string, format: date-time, description: Last modification time in the Source App when known.}
+    File:
+      allOf:
+        - $ref: '#/components/schemas/Item'
+        - type: object
+          required: [sourceUrl]
+          properties:
+            sizeBytes: {type: integer, minimum: 0, maximum: 9007199254740991}
+            mimeType: {type: string, minLength: 1, description: MIME type reported by the Provider.}
+    Note:
+      allOf:
+        - $ref: '#/components/schemas/Item'
+        - type: object
+          required: [bodyUrl]
+          properties:
+            bodyUrl: {$ref: '#/components/schemas/ApiLink'}
+    NoteBody:
+      type: object
+      required: [markdown]
+      properties:
+        markdown: {type: string, description: Unrendered Obsidian Markdown.}
+    TaskList:
+      type: object
+      required: [name, tasks]
+      properties:
+        name: {type: string}
+        tasks:
+          type: array
+          description: Tasks in Provider order.
+          items:
+            $ref: '#/components/schemas/Task'
+    Task:
+      allOf:
+        - $ref: '#/components/schemas/Item'
+        - type: object
+          required: [status, children]
+          properties:
+            status:
+              type: string
+              enum: [open, completed]
+              description: Provider-supplied status, independent of child statuses.
+            dueDate: {type: string, format: date}
+            children:
+              type: array
+              description: Direct subtasks in Provider order; empty for leaf tasks.
+              items:
+                $ref: '#/components/schemas/Task'
