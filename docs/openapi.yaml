@@ -4,8 +4,11 @@ info:
   version: 1.0.0
   description: |
     Read-only API for the personal PARA dashboard. Each request reads current
-    data; the backend does not fill gaps from earlier reads. A Provider read has
-    a 15-second timeout. Responses use `Cache-Control: no-store`.
+    data; the backend does not fill gaps from earlier reads. The deployment's
+    `PARA_PROVIDER_TIMEOUT_SECONDS` setting applies per Provider to entity
+    enumeration, entity contents, and note reads. File downloads apply it per
+    wait, as documented on the download operation. Responses use
+    `Cache-Control: no-store`.
 
     Within `/api/v1`, clients may rely on documented routes, required fields,
     field types, enum values, and behavior. Clients must ignore unknown response
@@ -70,7 +73,7 @@ paths:
   /{category}/{entityRef}:
     get:
       operationId: readEntity
-      summary: Read the files, note metadata, and task lists of one entity
+      summary: Read file metadata, note metadata, and task lists for one entity
       description: |
         By default reads every configured Provider, including those that did
         not list this entity. Does not read note bodies or file contents.
@@ -107,6 +110,64 @@ paths:
           $ref: '#/components/responses/UnknownProvider'
         '500':
           $ref: '#/components/responses/InternalError'
+  /{category}/{entityRef}/files/{providerId}/{relativePath}:
+    get:
+      operationId: downloadFile
+      summary: Download one file as an attachment
+      description: |
+        Reads only the owning Provider. Follow the file's `downloadUrl` as
+        supplied; `relativePath` captures the remaining path, including its
+        separators. Downloads transfer the full file without HTTP Range support.
+        `PARA_PROVIDER_TIMEOUT_SECONDS` applies separately to opening the file
+        and to each wait for the next block or end of stream from the Provider.
+        It does not limit total download duration. A Provider failure after
+        response headers have been sent aborts the transfer.
+      parameters:
+        - $ref: '#/components/parameters/Category'
+        - $ref: '#/components/parameters/EntityRef'
+        - $ref: '#/components/parameters/ItemProviderId'
+        - $ref: '#/components/parameters/ItemRelativePath'
+      responses:
+        '200':
+          description: |
+            The file bytes, streamed as an attachment. A zero-byte file is
+            valid. The response uses the known stream media type or defaults
+            to `application/octet-stream`.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Content-Disposition:
+              required: true
+              description: Attachment disposition with a safely encoded filename.
+              schema:
+                type: string
+              example: 'attachment; filename="Checklist.pdf"'
+            Content-Length:
+              description: Included only when the exact stream size is known, in bytes.
+              schema:
+                type: integer
+                minimum: 0
+          content:
+            '*/*': {}
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          description: The Provider is unknown (`provider_not_found`) or confirmed the file is absent (`file_not_found`).
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          $ref: '#/components/responses/ProviderReadFailed'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
+        '504':
+          $ref: '#/components/responses/ProviderTimeout'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /{category}/{entityRef}/notes/{providerId}/{relativePath}:
     get:
       operationId: readNoteBody
@@ -119,21 +180,8 @@ paths:
       parameters:
         - $ref: '#/components/parameters/Category'
         - $ref: '#/components/parameters/EntityRef'
-        - name: providerId
-          in: path
-          required: true
-          description: Canonically encoded Provider ID segment.
-          schema:
-            type: string
-            minLength: 1
-        - name: relativePath
-          in: path
-          required: true
-          description: One or more slash-delimited, canonically encoded path segments.
-          schema:
-            type: string
-            minLength: 1
-          example: Flights/Checklist.md
+        - $ref: '#/components/parameters/ItemProviderId'
+        - $ref: '#/components/parameters/ItemRelativePath'
       responses:
         '200':
           description: Note found. An empty Markdown string is a valid body.
@@ -156,32 +204,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '502':
-          description: The Provider read failed (`provider_read_failed`) or violated the Provider contract (`provider_contract_error`).
-          headers:
-            Cache-Control:
-              $ref: '#/components/headers/NoStore'
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
+          $ref: '#/components/responses/ProviderReadFailed'
         '503':
-          description: The configured Provider is unavailable (`provider_unavailable`).
-          headers:
-            Cache-Control:
-              $ref: '#/components/headers/NoStore'
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
+          $ref: '#/components/responses/ProviderUnavailable'
         '504':
-          description: The Provider read timed out (`provider_timeout`).
-          headers:
-            Cache-Control:
-              $ref: '#/components/headers/NoStore'
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
+          $ref: '#/components/responses/ProviderTimeout'
         '500':
           $ref: '#/components/responses/InternalError'
 components:
@@ -210,6 +237,22 @@ components:
       schema:
         type: string
         minLength: 1
+    ItemProviderId:
+      name: providerId
+      in: path
+      required: true
+      description: Canonically encoded Provider ID segment.
+      schema:
+        type: string
+        minLength: 1
+    ItemRelativePath:
+      name: relativePath
+      in: path
+      required: true
+      description: One or more slash-delimited, canonically encoded path segments.
+      schema:
+        type: string
+        minLength: 1
   headers:
     NoStore:
       required: true
@@ -228,6 +271,33 @@ components:
             $ref: '#/components/schemas/Problem'
     UnknownProvider:
       description: Provider filter matches no configured Provider (`provider_not_found`).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ProviderReadFailed:
+      description: The Provider read failed (`provider_read_failed`) or violated the Provider contract (`provider_contract_error`).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ProviderUnavailable:
+      description: The configured Provider is unavailable (`provider_unavailable`).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ProviderTimeout:
+      description: The Provider read timed out (`provider_timeout`).
       headers:
         Cache-Control:
           $ref: '#/components/headers/NoStore'
@@ -395,7 +465,7 @@ components:
           description: Same as the HTTP response status.
         code:
           type: string
-          enum: [invalid_request, provider_not_found, note_not_found, provider_read_failed, provider_contract_error, provider_unavailable, provider_timeout, internal_error]
+          enum: [invalid_request, provider_not_found, note_not_found, file_not_found, provider_read_failed, provider_contract_error, provider_unavailable, provider_timeout, internal_error]
         detail: {$ref: '#/components/schemas/ErrorMessage'}
     ApiLink:
       type: string
@@ -422,8 +492,9 @@ components:
       allOf:
         - $ref: '#/components/schemas/Item'
         - type: object
-          required: [sourceUrl]
+          required: [downloadUrl]
           properties:
+            downloadUrl: {$ref: '#/components/schemas/ApiLink'}
             sizeBytes: {type: integer, minimum: 0, maximum: 9007199254740991}
             mimeType: {type: string, minLength: 1, description: MIME type reported by the Provider.}
     Note:
