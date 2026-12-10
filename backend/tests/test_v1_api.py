@@ -4,9 +4,20 @@ from __future__ import annotations
 
 import json
 
+from litestar import Response
 from litestar.testing import TestClient
 
 from para_dashboard.app import create_app
+
+
+def _get_problem(url: str) -> Response:
+    """GET url and assert the response is a contract-shaped problem error."""
+    with TestClient(create_app()) as client:
+        response = client.get(url)
+
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["content-type"].startswith("application/problem+json")
+    return response
 
 
 def test_list_entities_streams_zero_provider_success() -> None:
@@ -28,13 +39,9 @@ def test_list_entities_streams_zero_provider_success() -> None:
 
 def test_provider_filter_empty_value_is_invalid() -> None:
     """An empty providerId filter is invalid, per the REST contract."""
-    with TestClient(create_app()) as client:
-        response = client.get("/api/v1/entities?providerId=")
+    response = _get_problem("/api/v1/entities?providerId=")
 
     assert response.status_code == 400
-    assert response.headers["cache-control"] == "no-store"
-    assert response.headers["content-type"].startswith("application/problem+json")
-
     problem = response.json()
     assert problem["type"] == "about:blank"
     assert problem["title"] == "Bad Request"
@@ -45,12 +52,11 @@ def test_provider_filter_empty_value_is_invalid() -> None:
 
 def test_provider_filter_repeated_values_are_invalid() -> None:
     """A repeated providerId filter is invalid, even when values match."""
-    with TestClient(create_app()) as client:
-        response = client.get("/api/v1/entities?providerId=obsidian&providerId=obsidian")
+    response = _get_problem(
+        "/api/v1/entities?providerId=obsidian&providerId=obsidian"
+    )
 
     assert response.status_code == 400
-    assert response.headers["cache-control"] == "no-store"
-
     problem = response.json()
     assert problem["status"] == 400
     assert problem["code"] == "invalid_request"
@@ -59,13 +65,9 @@ def test_provider_filter_repeated_values_are_invalid() -> None:
 
 def test_provider_filter_unknown_provider_is_not_found() -> None:
     """No Provider is configured, so any single providerId filter is unknown."""
-    with TestClient(create_app()) as client:
-        response = client.get("/api/v1/entities?providerId=obsidian")
+    response = _get_problem("/api/v1/entities?providerId=obsidian")
 
     assert response.status_code == 404
-    assert response.headers["cache-control"] == "no-store"
-    assert response.headers["content-type"].startswith("application/problem+json")
-
     problem = response.json()
     assert problem["type"] == "about:blank"
     assert problem["title"] == "Not Found"

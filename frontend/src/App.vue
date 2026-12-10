@@ -7,7 +7,7 @@ import UButton from '@nuxt/ui/components/Button.vue'
 type SmokeOutcome = {
   ok: boolean
   detail: string
-  raw: string
+  streamText: string
 }
 
 const outcome = ref<SmokeOutcome | null>(null)
@@ -23,16 +23,16 @@ async function runSmokeRead(): Promise<void> {
   outcome.value = null
   try {
     const response = await fetch('/api/v1/entities')
-    const raw = await response.text()
+    const streamText = await response.text()
     if (!response.ok) {
       outcome.value = {
         ok: false,
         detail: `Request failed with HTTP ${response.status}.`,
-        raw,
+        streamText,
       }
       return
     }
-    const lines = raw
+    const lines = streamText
       .split('\n')
       .filter((line) => line.length > 0)
       .map((line) => JSON.parse(line) as Record<string, unknown>)
@@ -42,7 +42,7 @@ async function runSmokeRead(): Promise<void> {
       outcome.value = {
         ok: false,
         detail: 'Stream ended without a start or end line.',
-        raw,
+        streamText,
       }
       return
     }
@@ -50,13 +50,13 @@ async function runSmokeRead(): Promise<void> {
     outcome.value = {
       ok: end.status === 'success',
       detail: `Stream ended with status "${String(end.status)}" and ${providers.length} Provider(s) selected.`,
-      raw,
+      streamText,
     }
   } catch (error) {
     outcome.value = {
       ok: false,
       detail: error instanceof Error ? error.message : String(error),
-      raw: '',
+      streamText: '',
     }
   } finally {
     checking.value = false
@@ -86,9 +86,9 @@ onMounted(runSmokeRead)
         :description="outcome.detail"
       />
       <pre
-        v-if="outcome && outcome.raw"
+        v-if="outcome && outcome.streamText"
         class="whitespace-pre-wrap break-all text-xs opacity-70"
-      >{{ outcome.raw }}</pre>
+      >{{ outcome.streamText }}</pre>
     </main>
   </UApp>
 </template>

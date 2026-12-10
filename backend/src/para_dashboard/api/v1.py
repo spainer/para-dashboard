@@ -16,6 +16,16 @@ from litestar import Request, Router, Response, get
 PROVIDER_FILTER_DETAIL = "providerId must appear exactly once with a non-empty value."
 
 
+def _response(content: str, media_type: str, status_code: int = 200) -> Response:
+    """Wrap a body in the API's response shape: ``no-store`` caching."""
+    return Response(
+        content=content,
+        media_type=media_type,
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def _problem(status_code: int, title: str, code: str, detail: str) -> Response:
     """Build a client-safe ``problem+json`` error per the REST contract."""
     body = json.dumps(
@@ -28,12 +38,7 @@ def _problem(status_code: int, title: str, code: str, detail: str) -> Response:
         },
         separators=(",", ":"),
     )
-    return Response(
-        content=body,
-        media_type="application/problem+json",
-        status_code=status_code,
-        headers={"Cache-Control": "no-store"},
-    )
+    return _response(body, "application/problem+json", status_code)
 
 
 @get("/entities")
@@ -62,11 +67,7 @@ async def list_entities(request: Request) -> Response:
             {"type": "end", "status": "success"},
         )
     )
-    return Response(
-        content=body,
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-store"},
-    )
+    return _response(body, "application/x-ndjson")
 
 
 v1_router = Router(path="/api/v1", route_handlers=[list_entities])
