@@ -4,15 +4,13 @@ Only the zero-Provider slice of the contract exists so far: with no Providers
 configured, ``GET /entities`` streams a start line with no Providers and an
 end line with ``success``, a contents read ends with ``absent``, and item
 reads report the owning Provider as unknown. The Provider runtime (#22) fills
-in :func:`_select_providers`; production reads and plugin loading are later
+in the Provider selection; production reads and plugin loading are later
 slices.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Literal, get_args
 
 from litestar import Request, Response, Router, get
@@ -40,32 +38,6 @@ class _InvalidProviderFilter(Exception):
     """The ``providerId`` query filter is empty or repeated."""
 
 
-@dataclass(frozen=True)
-class SelectedProvider:
-    """A Provider selected for a read, as listed on the stream start line."""
-
-    id: str
-    display_name: str
-    source_app_name: str | None = None
-
-    def start_line_entry(self) -> dict[str, object]:
-        """The Provider's start-line entry per the REST contract."""
-        entry: dict[str, object] = {"id": self.id, "displayName": self.display_name}
-        if self.source_app_name is not None:
-            entry["sourceAppName"] = self.source_app_name
-        return entry
-
-
-def _select_providers(provider_filter: str | None) -> list[SelectedProvider]:
-    """Resolve the read's Provider selection.
-
-    No Provider is configured until the Provider runtime arrives (#22), so
-    this always returns an empty selection; a non-empty filter then matches
-    no Provider and callers report ``provider_not_found``.
-    """
-    return []
-
-
 def _provider_filter(request: Request) -> str | None:
     """Validate the ``providerId`` query filter; ``None`` means no filter.
 
@@ -81,30 +53,29 @@ def _provider_filter(request: Request) -> str | None:
     return values[0] if values else None
 
 
-def _selection_or_error(request: Request) -> tuple[Response | None, list[SelectedProvider]]:
-    """Resolve the filter and selection, or the error response for them."""
+def _selection_error(request: Request) -> Response | None:
+    """Validate the ``providerId`` filter and resolve the selection.
+
+    No Provider is configured until the Provider runtime arrives (#22), so
+    the selection is always empty and any non-empty filter matches no
+    Provider.
+    """
     try:
         provider_filter = _provider_filter(request)
     except _InvalidProviderFilter:
-        return problem_response(400, "invalid_request", _PROVIDER_FILTER_DETAIL), []
-    selected = _select_providers(provider_filter)
-    if provider_filter is not None and not selected:
-        return (
-            problem_response(404, "provider_not_found", _UNKNOWN_PROVIDER_DETAIL),
-            [],
-        )
-    return None, selected
+        return problem_response(400, "invalid_request", _PROVIDER_FILTER_DETAIL)
+    if provider_filter is not None:
+        return problem_response(404, "provider_not_found", _UNKNOWN_PROVIDER_DETAIL)
+    return None
 
 
-def _stream(
-    selected: Sequence[SelectedProvider],
-    end_status: Literal["success", "partial", "failed", "absent"],
-) -> Response:
-    """Frame a stream: a start line, one result line per selected Provider
-    (with the Provider runtime, #22), and the end line. Every line ends with
-    LF."""
+def _stream(end_status: Literal["success", "absent"]) -> Response:
+    """Frame the zero-Provider stream: a start line listing no Providers and
+    the end line. The Provider runtime (#22) lists the selected Providers on
+    the start line and adds one result line per Provider. Every line ends
+    with LF."""
     lines: list[dict[str, object]] = [
-        {"type": "start", "providers": [p.start_line_entry() for p in selected]},
+        {"type": "start", "providers": []},
         {"type": "end", "status": end_status},
     ]
     body = "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines)
@@ -132,8 +103,10 @@ def _validate_item_params(
     if error is not None:
         return error
     try:
-        decode_segment(provider_id)
+        provider_id_value = decode_segment(provider_id)
     except InvalidReferenceError:
+        return problem_response(400, "invalid_request", _PROVIDER_ID_DETAIL)
+    if provider_id_value == "":
         return problem_response(400, "invalid_request", _PROVIDER_ID_DETAIL)
     try:
         # The path converter captures the remainder with its leading slash.
@@ -146,10 +119,10 @@ def _validate_item_params(
 @get("/entities")
 async def list_entities(request: Request) -> Response:
     """Stream one result per selected Provider; none are configured yet."""
-    error, selected = _selection_or_error(request)
+    error = _selection_error(request)
     if error is not None:
         return error
-    return _stream(selected, "success")
+    return _stream("success")
 
 
 @get("/{category:str}/{entity_ref:str}")
@@ -162,11 +135,11 @@ async def read_entity(
     error = _validate_entity_params(category, entity_ref)
     if error is not None:
         return error
-    error, selected = _selection_or_error(request)
+    error = _selection_error(request)
     if error is not None:
         return error
     # With no Providers selected, nothing confirms the entity: absent.
-    return _stream(selected, "absent")
+    return _stream("absent")
 
 
 @get("/{category:str}/{entity_ref:str}/files/{provider_id:str}/{relative_path:path}")

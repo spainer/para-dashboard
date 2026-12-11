@@ -9,10 +9,9 @@ of note reads and file downloads arrive with the Provider runtime (#23–#25).
 
 from __future__ import annotations
 
-import json
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 import yaml
@@ -20,6 +19,8 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 from litestar.testing import TestClient
 
+from ndjson import ndjson_lines
+from para_dashboard.api.errors import ProblemCode
 from para_dashboard.app import create_app
 
 OPENAPI: dict[str, Any] = yaml.safe_load(
@@ -83,11 +84,6 @@ def _validate(instance: Any, schema: Any) -> None:
     Draft202012Validator(_resolve(schema)).validate(instance)
 
 
-def _ndjson_lines(text: str) -> list[dict[str, Any]]:
-    assert text.endswith("\n"), "every stream line ends with LF"
-    return [json.loads(line) for line in text.splitlines()]
-
-
 def test_item_schema_rejects_undocumented_lines() -> None:
     """The schema oracle bites: an undocumented line type is rejected."""
     item_schema = _pointer(
@@ -148,6 +144,12 @@ def test_problem_status_enum_excludes_405() -> None:
     assert 405 not in status_enum
 
 
+def test_problem_code_mirror_matches_the_document_enum() -> None:
+    """The ``ProblemCode`` mirror names exactly the document's ``code`` enum."""
+    code_enum = _pointer("#/components/schemas/Problem")["properties"]["code"]["enum"]
+    assert sorted(get_args(ProblemCode)) == sorted(code_enum)
+
+
 def test_entity_stream_lines_validate_against_the_documented_item_schema() -> None:
     """Each ``/entities`` line matches the operation's documented item schema."""
     item_schema = _pointer(
@@ -160,7 +162,7 @@ def test_entity_stream_lines_validate_against_the_documented_item_schema() -> No
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["content-type"].startswith("application/x-ndjson")
-    lines = _ndjson_lines(response.text)
+    lines = ndjson_lines(response.text)
     for line in lines:
         _validate(line, item_schema)
     # With no Providers selected, the stream is start + end with success and
@@ -182,7 +184,7 @@ def test_contents_stream_lines_validate_and_end_absent() -> None:
 
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
-    lines = _ndjson_lines(response.text)
+    lines = ndjson_lines(response.text)
     for line in lines:
         _validate(line, item_schema)
     assert lines[0]["type"] == "start"

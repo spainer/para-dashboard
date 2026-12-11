@@ -11,12 +11,28 @@ from __future__ import annotations
 import json
 import logging
 from http import HTTPStatus
+from typing import Literal
 
 from litestar import Request, Response
 from litestar.exceptions import NotFoundException
 from litestar.types import ExceptionHandlersMap
 
 logger = logging.getLogger(__name__)
+
+#: The problem codes documented in ``docs/openapi.yaml``'s ``Problem.code``
+#: enum. The document is the oracle; the contract tests pin this mirror.
+ProblemCode = Literal[
+    "invalid_request",
+    "provider_not_found",
+    "note_not_found",
+    "file_not_found",
+    "route_not_found",
+    "provider_read_failed",
+    "provider_contract_error",
+    "provider_unavailable",
+    "provider_timeout",
+    "internal_error",
+]
 
 
 def no_store_response(content: str, media_type: str, status_code: int = 200) -> Response:
@@ -29,7 +45,7 @@ def no_store_response(content: str, media_type: str, status_code: int = 200) -> 
     )
 
 
-def problem_response(status_code: int, code: str, detail: str) -> Response:
+def problem_response(status_code: int, code: ProblemCode, detail: str) -> Response:
     """Build a client-safe ``problem+json`` error per the REST contract.
 
     The ``title`` is the standard title of the HTTP status; the ``detail`` is

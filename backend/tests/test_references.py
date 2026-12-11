@@ -1,11 +1,7 @@
-"""HTTP-boundary support tests for canonical reference encoding.
+"""Tests pinning the canonical reference encoding against the REST contract.
 
-The oracle is the ``info.description`` block of ``docs/openapi.yaml``: each
-URL segment derived from a normalized name, Provider ID, or relative path
-segment leaves ``[A-Za-z0-9._-]+`` as-is except ``.`` and ``..``; otherwise it
-uses ``~`` followed by unpadded base64url of the exact UTF-8 bytes. A relative
-path splits on ``/`` and encodes every segment separately, preserving the
-separators.
+The oracle is the ``info.description`` block of ``docs/openapi.yaml``; the
+rules themselves are documented on ``para_dashboard.api.references``.
 """
 
 from __future__ import annotations

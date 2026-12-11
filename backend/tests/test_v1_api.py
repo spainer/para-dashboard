@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
-
 import pytest
 from litestar import Litestar, Response, get
 from litestar.testing import TestClient
 
+from ndjson import ndjson_lines
 from para_dashboard.api.errors import API_EXCEPTION_HANDLERS
 from para_dashboard.app import create_app
 
@@ -30,9 +29,8 @@ def test_list_entities_streams_zero_provider_success() -> None:
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["content-type"].startswith("application/x-ndjson")
-    assert response.text.endswith("\n")
 
-    lines = [json.loads(line) for line in response.text.splitlines()]
+    lines = ndjson_lines(response.text)
     assert lines == [
         {"type": "start", "providers": []},
         {"type": "end", "status": "success"},
@@ -87,7 +85,7 @@ def test_read_entity_streams_zero_provider_absent() -> None:
             assert response.status_code == 200
             assert response.headers["cache-control"] == "no-store"
             assert response.headers["content-type"].startswith("application/x-ndjson")
-            lines = [json.loads(line) for line in response.text.splitlines()]
+            lines = ndjson_lines(response.text)
             assert lines == [
                 {"type": "start", "providers": []},
                 {"type": "end", "status": "absent"},
@@ -101,7 +99,7 @@ def test_read_entity_accepts_canonically_encoded_refs() -> None:
         response = client.get("/api/v1/projects/~Q2Fmw6k")
 
     assert response.status_code == 200
-    lines = [json.loads(line) for line in response.text.splitlines()]
+    lines = ndjson_lines(response.text)
     assert lines[-1] == {"type": "end", "status": "absent"}
 
 
@@ -182,6 +180,7 @@ def test_file_download_accepts_encoded_provider_and_path_segments() -> None:
         "/api/v1/bogus/Travel/files/obsidian/a.pdf",  # category
         "/api/v1/projects/~!!/files/obsidian/a.pdf",  # entityRef
         "/api/v1/projects/Travel/files/~!!/a.pdf",  # providerId
+        "/api/v1/projects/Travel/files/~/a.pdf",  # empty providerId
         "/api/v1/projects/Travel/files/obsidian/~!!",  # relativePath
     ],
 )
@@ -213,6 +212,7 @@ def test_note_read_with_no_providers_is_provider_not_found() -> None:
         "/api/v1/bogus/Travel/notes/obsidian/a.md",  # category
         "/api/v1/projects/~/notes/obsidian/a.md",  # entityRef
         "/api/v1/projects/Travel/notes/~Y/a.md",  # providerId
+        "/api/v1/projects/Travel/notes/~/a.md",  # empty providerId
         "/api/v1/projects/Travel/notes/obsidian/~!!",  # relativePath
     ],
 )
