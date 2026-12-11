@@ -16,10 +16,10 @@ streams a start line with no Providers and an end line with `success`.
 | Path        | Contents                                              |
 | ----------- | ----------------------------------------------------- |
 | `dev.sh`    | One-command dev launcher: both services, one action   |
-| `backend/`  | Litestar app, uv-managed, package `para_dashboard`     |
-| `frontend/` | Vue 3 + Nuxt UI + Vite app                             |
-| `docs/`     | REST contract (`openapi.yaml`), agent and domain docs  |
-| `.github/workflows/ci.yml` | Push checks: pytest, Vitest, Playwright |
+| `backend/`  | Litestar app, uv-managed, package `para_dashboard`    |
+| `frontend/` | Vue 3 + Nuxt UI + Vite app                            |
+| `docs/`     | REST contract (`openapi.yaml`), agent and domain docs |
+| `.github/`  | CI push checks: pytest, Vitest, Playwright            |
 
 ## Prerequisites
 
@@ -263,18 +263,20 @@ With both servers running, the bootstrap can be verified three ways:
 push and every `v*` tag push, against the commit being pushed, and fails the
 run when any check fails. Three jobs run in parallel:
 
-| Job        | Checks                                                                      |
-| ---------- | --------------------------------------------------------------------------- |
-| `backend`  | `uv run pytest` in `backend/` — the HTTP-boundary API tests.                |
-| `frontend` | `npm ci`, `npm run type-check`, and `npm run test` (Vitest) in `frontend/`. |
+| Job        | Checks                                                                           |
+| ---------- | -------------------------------------------------------------------------------- |
+| `backend`  | `uv run pytest` in `backend/` — the HTTP-boundary API tests.                     |
+| `frontend` | `npm ci`, `npm run type-check`, and `npm run test` (Vitest) in `frontend/`.      |
 | `browser`  | `npm run test:e2e` — the Playwright Chromium smoke suite against the live stack. |
 
 The checks need no production credentials: the app runs with no Providers
 configured, and the jobs use only the repository's own tooling. The browser
 job starts the documented services itself — Litestar on 8000, Vite on 5173 —
-and fails the run if either does not become ready in time. Qualifying
-release tags (canonical `vMAJOR.MINOR.PATCH`) run the same checks; release
-publication is a separate workflow that validates the tag form itself.
+and fails the run if either does not become ready in time; Vite's readiness
+check goes through the proxy, so the suite only starts once the
+browser-to-API route answers end to end. Every `v*` tag push runs the same
+checks; release publication (a separate workflow) restricts itself to the
+canonical `vMAJOR.MINOR.PATCH` form.
 
 Run the same checks locally:
 

@@ -14,10 +14,14 @@ import App from './App.vue'
 const ZERO_PROVIDER_STREAM =
   '{"type":"start","providers":[]}\n{"type":"end","status":"success"}\n'
 
-function stubFetch(status: number, ok: boolean, body: string): void {
+function stubFetch(status: number, body: string): void {
   vi.stubGlobal(
     'fetch',
-    vi.fn(async () => ({ ok, status, text: async () => body })),
+    vi.fn(async () => ({
+      ok: status >= 200 && status < 300,
+      status,
+      text: async () => body,
+    })),
   )
 }
 
@@ -27,7 +31,7 @@ afterEach(() => {
 
 describe('smoke read of /api/v1/entities', () => {
   it('reports the documented zero-Provider stream as a successful read', async () => {
-    stubFetch(200, true, ZERO_PROVIDER_STREAM)
+    stubFetch(200, ZERO_PROVIDER_STREAM)
 
     const wrapper = mount(App)
     await flushPromises()
@@ -42,7 +46,7 @@ describe('smoke read of /api/v1/entities', () => {
   })
 
   it('reports a failed HTTP response instead of parsing its body', async () => {
-    stubFetch(500, false, 'not the stream')
+    stubFetch(500, 'not the stream')
 
     const wrapper = mount(App)
     await flushPromises()
@@ -52,7 +56,7 @@ describe('smoke read of /api/v1/entities', () => {
   })
 
   it('reports a stream that never reaches its end line as a failed read', async () => {
-    stubFetch(200, true, '{"type":"start","providers":[]}\n')
+    stubFetch(200, '{"type":"start","providers":[]}\n')
 
     const wrapper = mount(App)
     await flushPromises()
