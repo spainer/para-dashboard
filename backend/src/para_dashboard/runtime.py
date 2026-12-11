@@ -16,9 +16,11 @@ side of the Provider contract (issue #22, resolving wayfinder #2/#4/#5/#10):
   mappings. Missing, ambiguous, or failing registrations and failed
   initialization make only the affected Provider unavailable; every other
   Provider stays active.
-- **Reads.** Every enumeration and entity-contents read runs under the
-  deployment's per-Provider timeout (``PARA_PROVIDER_TIMEOUT_SECONDS``,
-  default 15). A timeout is a failure, never evidence of absence.
+- **Reads.** Every enumeration, entity-contents read, note-body read, and
+  file open runs under the deployment's per-Provider timeout
+  (``PARA_PROVIDER_TIMEOUT_SECONDS``, default 15). A timeout is a failure,
+  never evidence of absence. A file download's chunks are waited on
+  per block, so one slow block fails the transfer instead of the open.
 - **Validation.** Results are checked against the contract before they reach
   the API: entity categories are valid, normalized names are nonempty, and a
   Provider may report at most one entity per normalized key — colliding
@@ -38,7 +40,7 @@ import asyncio
 import json
 import logging
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from importlib.metadata import entry_points
@@ -51,6 +53,7 @@ from para_dashboard.provider import (
     ContentKind,
     EntityKey,
     File,
+    FileDownload,
     Note,
     Provider,
     ProviderContractError,
@@ -207,6 +210,55 @@ class ContentsOutcome:
     notes: tuple[Note, ...] = ()
     task_lists: tuple[TaskList, ...] = ()
     errors: tuple[ContentsError, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReadError:
+    """One client-safe item-read error (a note body or a file open). Unlike
+    contents errors, an item read has no sections: every error scopes to the
+    whole read."""
+
+    code: IssueCode
+    message: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class NoteOutcome:
+    """The validated outcome of one Provider's note-body read.
+
+    ``absent`` confirms the note does not exist (the Provider returned
+    ``None``); ``success`` carries the Markdown body — including the empty
+    string, a valid empty note; ``failed`` establishes neither.
+    """
+
+    provider_id: str
+    status: Literal["success", "failed", "absent"]
+    markdown: str | None = None
+    errors: tuple[ReadError, ...] = ()
+
+
+async def _noop_terminate() -> None:
+    """The termination handle of an outcome that owns nothing (absent or
+    failed file opens): callable, like every handle, and safe to call any
+    number of times."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class FileOutcome:
+    """The validated outcome of opening one file from one Provider.
+
+    ``absent`` confirms the file does not exist (the Provider's context
+    yielded ``None``); ``success`` carries the canonical download and the
+    handle that terminates the Provider's context; ``failed`` establishes
+    neither. ``terminate`` is present in every status: idempotent, safe to
+    call unconditionally, and the API's deterministic cleanup hook.
+    """
+
+    provider_id: str
+    status: Literal["success", "failed", "absent"]
+    download: FileDownload | None = None
+    errors: tuple[ReadError, ...] = ()
+    terminate: Callable[[], Awaitable[None]] = _noop_terminate
 
 
 class _ContractViolation(Exception):
@@ -550,6 +602,142 @@ class ProviderRuntime:
             return ContentsOutcome(provider_id=provider.record.id, status="absent")
         return self._contents_from_result(provider.record.id, result)
 
+    async def read_note(
+        self, provider: ProviderSelection, entity: EntityKey, relative_path: str
+    ) -> NoteOutcome:
+        """Read one note's Markdown body from one selected Provider under the
+        per-Provider timeout.
+
+        Never raises: an unavailable Provider, a timeout, or any other
+        failure becomes a failed outcome with a client-safe error. ``None``
+        from the Provider confirms absence; the empty string is a valid
+        empty note. Anything that is neither ``str`` nor ``None`` is a
+        contract error.
+        """
+        if isinstance(provider, UnavailableProvider):
+            return self._failed_note(provider.record.id, "provider_unavailable")
+        try:
+            async with asyncio.timeout(self._timeout_seconds):
+                result = await provider.instance.read_note(entity, relative_path)
+        except TimeoutError:
+            logger.warning(
+                "Provider '%s' note body read timed out after %ss.",
+                provider.record.id,
+                self._timeout_seconds,
+            )
+            return self._failed_note(provider.record.id, "provider_timeout")
+        except ProviderContractError as exc:
+            logger.warning(
+                "Provider '%s' note body read reported a contract violation (%s).",
+                provider.record.id,
+                type(exc).__name__,
+            )
+            return self._failed_note(provider.record.id, "provider_contract_error")
+        except Exception as exc:
+            logger.warning(
+                "Provider '%s' note body read failed (%s).",
+                provider.record.id,
+                type(exc).__name__,
+            )
+            return self._failed_note(provider.record.id, "provider_read_failed")
+        if result is None:
+            return NoteOutcome(provider_id=provider.record.id, status="absent")
+        if not isinstance(result, str):
+            return self._failed_note(provider.record.id, "provider_contract_error")
+        return NoteOutcome(
+            provider_id=provider.record.id, status="success", markdown=result
+        )
+
+    async def open_file(
+        self, provider: ProviderSelection, entity: EntityKey, relative_path: str
+    ) -> FileOutcome:
+        """Open one file from one selected Provider under the per-Provider
+        timeout.
+
+        Never raises: an unavailable Provider, an open timeout, an enter
+        failure, or any other failure becomes a failed outcome with a
+        client-safe error. ``None`` from the context confirms absence and
+        exits the context immediately. After a successful enter the runtime
+        owns the context: the download's chunks are rebuilt as a stream that
+        waits per block under the same timeout, terminates the context when
+        it ends (normally, failed, or closed), and the outcome's
+        ``terminate`` handle exits it idempotently for the API's cleanup.
+        """
+        if isinstance(provider, UnavailableProvider):
+            return self._failed_file(provider.record.id, "provider_unavailable")
+        try:
+            async with asyncio.timeout(self._timeout_seconds):
+                context = provider.instance.open_file(entity, relative_path)
+                download = await context.__aenter__()
+        except TimeoutError:
+            logger.warning(
+                "Provider '%s' file open timed out after %ss.",
+                provider.record.id,
+                self._timeout_seconds,
+            )
+            return self._failed_file(provider.record.id, "provider_timeout")
+        except ProviderContractError as exc:
+            logger.warning(
+                "Provider '%s' file open reported a contract violation (%s).",
+                provider.record.id,
+                type(exc).__name__,
+            )
+            return self._failed_file(provider.record.id, "provider_contract_error")
+        except Exception as exc:
+            logger.warning(
+                "Provider '%s' file open failed (%s).",
+                provider.record.id,
+                type(exc).__name__,
+            )
+            return self._failed_file(provider.record.id, "provider_read_failed")
+        if download is None:
+            await self._exit_file_context(context, provider.record.id)
+            return FileOutcome(provider_id=provider.record.id, status="absent")
+        try:
+            filename, chunks, mime_type, size_bytes = self._validate_download(download)
+        except _ContractViolation as exc:
+            logger.warning(
+                "Provider '%s' returned an unusable file download: %s",
+                provider.record.id,
+                exc,
+            )
+            await self._exit_file_context(context, provider.record.id)
+            return self._failed_file(provider.record.id, "provider_contract_error")
+
+        chunk_iter = chunks.__aiter__()
+        terminated = False
+
+        async def terminate() -> None:
+            nonlocal terminated
+            if terminated:
+                return
+            terminated = True
+            await self._exit_file_context(context, provider.record.id)
+
+        async def stream() -> AsyncIterator[bytes]:
+            try:
+                while True:
+                    try:
+                        async with asyncio.timeout(self._timeout_seconds):
+                            block = await chunk_iter.__anext__()
+                    except StopAsyncIteration:
+                        return
+                    yield block
+            finally:
+                await terminate()
+
+        return FileOutcome(
+            provider_id=provider.record.id,
+            status="success",
+            download=FileDownload(
+                filename=filename,
+                chunks=stream(),
+                mime_type=mime_type,
+                size_bytes=size_bytes,
+            ),
+            terminate=terminate,
+        )
+
     async def aclose(self) -> None:
         """Close every initialized instance at shutdown, in configuration
         order. A failing close is logged and does not stop the others."""
@@ -704,6 +892,65 @@ class ProviderRuntime:
                 ContentsError(code=code, message=_SAFE_MESSAGES[code]),
             ),
         )
+
+    def _failed_note(self, provider_id: str, code: IssueCode) -> NoteOutcome:
+        return NoteOutcome(
+            provider_id=provider_id,
+            status="failed",
+            errors=(
+                ReadError(code=code, message=_SAFE_MESSAGES[code]),
+            ),
+        )
+
+    def _failed_file(self, provider_id: str, code: IssueCode) -> FileOutcome:
+        return FileOutcome(
+            provider_id=provider_id,
+            status="failed",
+            errors=(
+                ReadError(code=code, message=_SAFE_MESSAGES[code]),
+            ),
+        )
+
+    async def _exit_file_context(self, context: object, provider_id: str) -> None:
+        """Exit an opened file context once the dashboard owns it no more.
+        A failing exit is logged and never changes an outcome (the contract:
+        the Provider releases what it acquired)."""
+        try:
+            await context.__aexit__(None, None, None)
+        except Exception as exc:
+            logger.warning(
+                "Provider '%s' file context cleanup failed (%s).",
+                provider_id,
+                type(exc).__name__,
+            )
+
+    def _validate_download(
+        self, download: object
+    ) -> tuple[str, AsyncIterator[bytes], str | None, int | None]:
+        """Validate one reported file download by shape: a nonempty
+        ``filename``, an async ``chunks`` iterable, ``mime_type`` ``None`` or
+        a nonempty string, and ``size_bytes`` ``None`` or a nonnegative
+        integer within the contract maximum. Any violation fails the whole
+        open (the fixed message never quotes the value)."""
+        filename = getattr(download, "filename", None)
+        if not isinstance(filename, str) or filename == "":
+            raise _ContractViolation("a file download has no filename")
+        chunks = getattr(download, "chunks", None)
+        if chunks is None or not hasattr(chunks, "__aiter__"):
+            raise _ContractViolation("a file download has no async chunk iterable")
+        mime_type = getattr(download, "mime_type", None)
+        if mime_type is not None and (
+            not isinstance(mime_type, str) or mime_type == ""
+        ):
+            raise _ContractViolation("a file download has an invalid mime type")
+        size_bytes = getattr(download, "size_bytes", None)
+        if size_bytes is not None:
+            # bool is an int subclass, but JSON true is not an integer.
+            if isinstance(size_bytes, bool) or not isinstance(size_bytes, int):
+                raise _ContractViolation("a file download has an invalid size")
+            if size_bytes < 0 or size_bytes > _MAX_SIZE_BYTES:
+                raise _ContractViolation("a file download has an invalid size")
+        return filename, chunks, mime_type, size_bytes
 
     def _contents_from_result(
         self, provider_id: str, result: object

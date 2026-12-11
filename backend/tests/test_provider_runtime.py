@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -43,6 +43,8 @@ from para_dashboard.runtime import (
     PROVIDERS_ENV_VAR,
     TIMEOUT_ENV_VAR,
     ActiveProvider,
+    FileOutcome,
+    NoteOutcome,
     ProviderConfigError,
     ProviderRuntime,
     UnavailableProvider,
@@ -83,9 +85,9 @@ class _FakeProvider:
     Enumeration must never call ``read_entity``, ``read_note``, or
     ``open_file``; if the runtime did, the tripwire exception would surface
     as a failed enumeration instead of a successful one. Configuring
-    ``contents`` or ``contents_raises`` turns the ``read_entity`` tripwire
-    into the configured response (``None`` included, for confirmed absence);
-    the note and file tripwires stay until later slices use them.
+    ``contents``/``contents_raises``, ``notes``/``notes_raises``, or
+    ``files``/``files_raises`` turns the matching tripwire into the
+    configured response (``None`` included, for confirmed absence).
     """
 
     def __init__(
@@ -100,14 +102,13 @@ class _FakeProvider:
         contents: Any = _UNSET,
         contents_raises: Exception | None = None,
         contents_delay: float = 0.0,
-        notes: Mapping[tuple[str, str], Any] = {},
-        notes_raises: Mapping[tuple[str, str], Exception] = {},
+        notes: Mapping[tuple[Any, str], Any] = {},
+        notes_raises: Mapping[tuple[Any, str], Exception] = {},
         note_delay: float = 0.0,
-        files: Mapping[tuple[str, str], Any] = {},
-        files_raises: Mapping[tuple[str, str], Exception] = {},
+        files: Mapping[tuple[Any, str], FileDownload | None] = {},
+        files_raises: Mapping[tuple[Any, str], Exception] = {},
         file_open_delay: float = 0.0,
-        file_block_delay: float = 0.0,
-        file_chunks_per_block: int = 1,
+        file_enter_raises: Exception | None = None,
     ) -> None:
         self._result = EntityList() if result is None else result
         self._source_app_name = source_app_name
@@ -124,12 +125,12 @@ class _FakeProvider:
         self._files = files
         self._files_raises = files_raises
         self._file_open_delay = file_open_delay
-        self._file_block_delay = file_block_delay
-        self._file_chunks_per_block = file_chunks_per_block
+        self._file_enter_raises = file_enter_raises
         self.list_calls = 0
         self.read_entity_calls: list[Any] = []
         self.read_note_calls: list[tuple[Any, str]] = []
         self.open_file_calls: list[tuple[Any, str]] = []
+        self.open_file_contexts: list[_FakeFileContext] = []
         self.closed = False
 
     @property
@@ -172,14 +173,15 @@ class _FakeProvider:
         self.open_file_calls.append((entity, relative_path))
         if (entity, relative_path) not in self._files:
             raise AssertionError("enumeration must not open files")
-        if self._files_raises.get((entity, relative_path)) is not None:
+        if (entity, relative_path) in self._files_raises:
             raise self._files_raises[(entity, relative_path)]
-        return _FakeFileDownload(
+        context = _FakeFileContext(
             self._files[(entity, relative_path)],
             open_delay=self._file_open_delay,
-            block_delay=self._file_block_delay,
-            chunks_per_block=self._file_chunks_per_block,
+            enter_raises=self._file_enter_raises,
         )
+        self.open_file_contexts.append(context)
+        return context
 
     async def aclose(self) -> None:
         if self._close_raises is not None:
@@ -187,54 +189,60 @@ class _FakeProvider:
         self.closed = True
 
 
-class _FakeFileDownload:
-    """A ``FileDownload`` stand-in: an async context of async byte chunks.
-
-    Mirrors the real context's cancellation behavior: cancelling a chunk
-    wait propagates out of ``__anext__`` (as it does out of a real stream
-    read). Tracks enter/exit so a test can prove the context is terminated
-    even when the client disconnects mid-stream.
-    """
+class _FakeFileContext:
+    """An async context manager stand-in around a ``FileDownload``, tracking
+    enter/exit counts so a test can prove the dashboard terminates the
+    context exactly once after a successful open — and never after a failed
+    enter (the contract: a failed ``__aenter__`` is not followed by
+    ``__aexit__``; the Provider releases what it acquired itself)."""
 
     def __init__(
         self,
-        download: FileDownload,
+        download: FileDownload | None,
         *,
         open_delay: float = 0.0,
-        block_delay: float = 0.0,
-        chunks_per_block: int = 1,
+        enter_raises: Exception | None = None,
     ) -> None:
         self._download = download
         self._open_delay = open_delay
-        self._block_delay = block_delay
-        self._chunks_per_block = chunks_per_block
-        self._chunks: list[bytes] = []
-        if download.chunk is not None:
-            # Split into blocks so slow-block timeouts are testable.
-            data = download.chunk
-            for start in range(0, len(data), self._chunks_per_block):
-                self._chunks.append(data[start : start + self._chunks_per_block])
+        self._enter_raises = enter_raises
         self.entered = 0
         self.exited = 0
 
-    async def __aenter__(self) -> FileDownload:
+    async def __aenter__(self) -> FileDownload | None:
         if self._open_delay > 0:
             await asyncio.sleep(self._open_delay)
+        if self._enter_raises is not None:
+            raise self._enter_raises
         self.entered += 1
         return self._download
 
     async def __aexit__(self, *exc_info: object) -> None:
         self.exited += 1
 
-    def __aiter__(self) -> "_FakeFileDownload":
-        return self
 
-    async def __anext__(self) -> bytes:
-        if self._block_delay > 0:
-            await asyncio.sleep(self._block_delay)
-        if not self._chunks:
-            raise StopAsyncIteration
-        return self._chunks.pop(0)
+def _byte_stream(
+    *blocks: bytes,
+    delay: float = 0.0,
+    raise_after: int | None = None,
+    raise_exc: Exception | None = None,
+) -> AsyncIterator[bytes]:
+    """An async iterator over ``blocks`` as a download's ``chunks``.
+
+    Optionally sleeps ``delay`` seconds before each block (per-block timeout
+    tests) and raises ``raise_exc`` instead of yielding the block at index
+    ``raise_after`` (mid-stream failure and timeout tests).
+    """
+
+    async def stream() -> AsyncIterator[bytes]:
+        for index, block in enumerate(blocks):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if raise_after is not None and index >= raise_after:
+                raise raise_exc if raise_exc is not None else RuntimeError("stream failed")
+            yield block
+
+    return stream()
 
 
 class _RecordingFactory:
@@ -1343,6 +1351,442 @@ def test_unscopedable_violations_fail_the_whole_read(
     assert len(outcome.errors) == 1
     assert outcome.errors[0].code == "provider_contract_error"
     assert outcome.errors[0].section is None
+
+
+# --------------------------------------------------------------------------
+# Note bodies: Markdown, absence, and failure.
+# --------------------------------------------------------------------------
+
+#: The entity key and item path the note-body reads below request.
+_NOTE_ENTITY = ("projects", "travel")
+_NOTE_PATH = "Notes/Weekly.md"
+
+
+def _note_body(
+    monkeypatch: pytest.MonkeyPatch, provider: _FakeProvider
+) -> NoteOutcome:
+    """One note-body read of the travel project's weekly note."""
+    runtime = _single(monkeypatch, provider)
+    return asyncio.run(
+        runtime.read_note(runtime.select(None)[0], _NOTE_ENTITY, _NOTE_PATH)
+    )
+
+
+def test_note_body_success_returns_the_markdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _FakeProvider(
+        notes={(_NOTE_ENTITY, _NOTE_PATH): "# Week\n\n- Plan the trip\n"}
+    )
+    outcome = _note_body(monkeypatch, provider)
+
+    assert outcome.status == "success"
+    assert outcome.markdown == "# Week\n\n- Plan the trip\n"
+    assert outcome.errors == ()
+    # The entity key and the exact path pass through untouched.
+    assert provider.read_note_calls == [(_NOTE_ENTITY, _NOTE_PATH)]
+
+
+def test_empty_markdown_is_a_valid_note_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The contract: ``""`` is a valid empty note — present, not absent."""
+    outcome = _note_body(monkeypatch, _FakeProvider(notes={(_NOTE_ENTITY, _NOTE_PATH): ""}))
+
+    assert outcome.status == "success"
+    assert outcome.markdown == ""
+    assert outcome.errors == ()
+
+
+def test_note_none_confirms_absence(monkeypatch: pytest.MonkeyPatch) -> None:
+    outcome = _note_body(monkeypatch, _FakeProvider(notes={(_NOTE_ENTITY, _NOTE_PATH): None}))
+
+    assert outcome.status == "absent"
+    assert outcome.markdown is None
+    assert outcome.errors == ()
+
+
+def test_non_string_note_body_is_a_contract_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outcome = _note_body(monkeypatch, _FakeProvider(notes={(_NOTE_ENTITY, _NOTE_PATH): 5}))
+
+    assert outcome.status == "failed"
+    assert outcome.markdown is None
+    assert len(outcome.errors) == 1
+    assert outcome.errors[0].code == "provider_contract_error"
+    assert outcome.errors[0].message != ""
+
+
+def test_note_read_timeout_is_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _FakeProvider(
+        notes={(_NOTE_ENTITY, _NOTE_PATH): "body"}, note_delay=30
+    )
+    runtime = _activated(
+        monkeypatch,
+        _records_json(_record()),
+        _FakeEntryPoint("sample", _RecordingFactory(build=lambda: provider)),
+        timeout_seconds=0.05,
+    )
+    outcome = asyncio.run(
+        runtime.read_note(runtime.select(None)[0], _NOTE_ENTITY, _NOTE_PATH)
+    )
+
+    assert outcome.status == "failed"
+    assert outcome.markdown is None
+    assert len(outcome.errors) == 1
+    assert outcome.errors[0].code == "provider_timeout"
+
+
+def test_note_read_exception_fails_without_leaking_its_text(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    key = (_NOTE_ENTITY, _NOTE_PATH)
+    provider = _FakeProvider(
+        notes={key: "x"},
+        notes_raises={key: RuntimeError("api_key=abc123 exploded")},
+    )
+    with caplog.at_level(logging.WARNING):
+        outcome = _note_body(monkeypatch, provider)
+
+    assert outcome.status == "failed"
+    assert outcome.errors[0].code == "provider_read_failed"
+    assert "abc123" not in outcome.errors[0].message
+    assert outcome.errors[0].message != ""
+    # The log names the Provider and the failure class, never the text.
+    assert "abc123" not in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "alpha" in caplog.text
+
+
+def test_note_body_of_an_unavailable_provider_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _activated(monkeypatch, _records_json(_record(plugin="absent")))
+    (provider,) = runtime.select(None)
+    outcome = asyncio.run(
+        runtime.read_note(provider, _NOTE_ENTITY, _NOTE_PATH)
+    )
+
+    assert outcome.status == "failed"
+    assert outcome.markdown is None
+    assert outcome.errors[0].code == "provider_unavailable"
+
+
+# --------------------------------------------------------------------------
+# File downloads: open lifecycle, chunk streams, absence, and failures.
+# --------------------------------------------------------------------------
+
+#: The entity key and item path the file opens below request. The download's
+#: filename is independent of the item path (the contract).
+_FILE_ENTITY = ("projects", "travel")
+_FILE_PATH = "Flights/Ticket.pdf"
+_FILE_KEY = (_FILE_ENTITY, _FILE_PATH)
+
+
+def _file_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: _FakeProvider,
+    *,
+    timeout_seconds: float = 15.0,
+) -> ProviderRuntime:
+    return _activated(
+        monkeypatch,
+        _records_json(_record()),
+        _FakeEntryPoint("sample", _RecordingFactory(build=lambda: provider)),
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def _file_open(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: _FakeProvider,
+    *,
+    timeout_seconds: float = 15.0,
+) -> FileOutcome:
+    """One synchronous file open of the travel project's ticket."""
+    runtime = _file_runtime(monkeypatch, provider, timeout_seconds=timeout_seconds)
+    return asyncio.run(
+        runtime.open_file(runtime.select(None)[0], _FILE_ENTITY, _FILE_PATH)
+    )
+
+
+def test_file_open_success_streams_the_download_and_terminates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _FakeProvider(
+        files={
+            _FILE_KEY: FileDownload(
+                filename="Ticket (final).pdf",
+                chunks=_byte_stream(b"%PDF", b"-1 "),
+                mime_type="application/pdf",
+                size_bytes=7,
+            )
+        }
+    )
+    runtime = _file_runtime(monkeypatch, provider)
+
+    async def scenario() -> tuple[FileOutcome, bytes]:
+        outcome = await runtime.open_file(
+            runtime.select(None)[0], _FILE_ENTITY, _FILE_PATH
+        )
+        # The context is open while the download streams.
+        assert provider.open_file_contexts[0].exited == 0
+        data = b"".join([block async for block in outcome.download.chunks])
+        await outcome.terminate()
+        return outcome, data
+
+    outcome, data = asyncio.run(scenario())
+
+    assert outcome.status == "success"
+    assert outcome.errors == ()
+    assert outcome.download.filename == "Ticket (final).pdf"
+    assert outcome.download.mime_type == "application/pdf"
+    assert outcome.download.size_bytes == 7
+    assert data == b"%PDF-1 "
+    # The entity key and the exact path pass through untouched.
+    assert provider.open_file_calls == [(_FILE_ENTITY, _FILE_PATH)]
+    # Consuming the stream terminated the context; the explicit terminate
+    # was a no-op (idempotent).
+    context = provider.open_file_contexts[0]
+    assert context.entered == 1
+    assert context.exited == 1
+
+
+def test_zero_byte_file_is_a_valid_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _FakeProvider(
+        files={_FILE_KEY: FileDownload(filename="empty.txt", chunks=_byte_stream(), size_bytes=0)}
+    )
+    runtime = _file_runtime(monkeypatch, provider)
+
+    async def scenario() -> bytes:
+        outcome = await runtime.open_file(
+            runtime.select(None)[0], _FILE_ENTITY, _FILE_PATH
+        )
+        assert outcome.status == "success"
+        return b"".join([block async for block in outcome.download.chunks])
+
+    assert asyncio.run(scenario()) == b""
+
+
+def test_file_none_confirms_absence_and_exits_the_context_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _FakeProvider(files={_FILE_KEY: None})
+    outcome = _file_open(monkeypatch, provider)
+
+    assert outcome.status == "absent"
+    assert outcome.download is None
+    assert outcome.errors == ()
+    context = provider.open_file_contexts[0]
+    assert context.entered == 1
+    assert context.exited == 1
+    # The handle of an absent outcome owns nothing but stays callable.
+    asyncio.run(outcome.terminate())
+    assert context.exited == 1
+
+
+def test_file_open_timeout_is_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _FakeProvider(
+        files={_FILE_KEY: FileDownload(filename="t.pdf", chunks=_byte_stream(b"a"))},
+        file_open_delay=30,
+    )
+    outcome = _file_open(monkeypatch, provider, timeout_seconds=0.05)
+
+    assert outcome.status == "failed"
+    assert outcome.download is None
+    assert len(outcome.errors) == 1
+    assert outcome.errors[0].code == "provider_timeout"
+    # The enter never completed, so nothing was acquired to release.
+    context = provider.open_file_contexts[0]
+    assert context.entered == 0
+    assert context.exited == 0
+
+
+def test_file_enter_failure_fails_without_exiting_the_context(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider = _FakeProvider(
+        files={_FILE_KEY: FileDownload(filename="t.pdf", chunks=_byte_stream(b"a"))},
+        file_enter_raises=RuntimeError("token=xyz789 exploded"),
+    )
+    with caplog.at_level(logging.WARNING):
+        outcome = _file_open(monkeypatch, provider)
+
+    assert outcome.status == "failed"
+    assert outcome.download is None
+    assert outcome.errors[0].code == "provider_read_failed"
+    assert "xyz789" not in outcome.errors[0].message
+    # A failed __aenter__ is not followed by __aexit__ (CM protocol); the
+    # Provider releases what it acquired itself.
+    context = provider.open_file_contexts[0]
+    assert context.entered == 0
+    assert context.exited == 0
+    # The log names the Provider and the failure class, never the text.
+    assert "xyz789" not in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "alpha" in caplog.text
+
+
+def test_file_open_call_failure_fails_the_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _FakeProvider(
+        files={_FILE_KEY: FileDownload(filename="t.pdf", chunks=_byte_stream(b"a"))},
+        files_raises={_FILE_KEY: OSError("connection refused")},
+    )
+    outcome = _file_open(monkeypatch, provider)
+
+    assert outcome.status == "failed"
+    assert outcome.download is None
+    assert outcome.errors[0].code == "provider_read_failed"
+    # open_file() raised before any context existed.
+    assert provider.open_file_contexts == []
+
+
+def test_file_stream_block_timeout_propagates_and_terminates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The per-block timeout wraps each chunk wait: a slow block fails the
+    transfer (the API aborts it) and the context is terminated."""
+    provider = _FakeProvider(
+        files={
+            _FILE_KEY: FileDownload(
+                filename="t.pdf", chunks=_byte_stream(b"a", b"b", delay=30)
+            )
+        }
+    )
+    runtime = _file_runtime(monkeypatch, provider, timeout_seconds=0.05)
+
+    async def scenario() -> FileOutcome:
+        outcome = await runtime.open_file(
+            runtime.select(None)[0], _FILE_ENTITY, _FILE_PATH
+        )
+        assert outcome.status == "success"
+        with pytest.raises(TimeoutError):
+            await outcome.download.chunks.__anext__()
+        await outcome.terminate()
+        return outcome
+
+    asyncio.run(scenario())
+    context = provider.open_file_contexts[0]
+    assert context.entered == 1
+    assert context.exited == 1
+
+
+def test_file_stream_midstream_failure_propagates_and_terminates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _FakeProvider(
+        files={
+            _FILE_KEY: FileDownload(
+                filename="t.pdf",
+                chunks=_byte_stream(b"a", b"b", raise_after=1, raise_exc=OSError("disk gone")),
+            )
+        }
+    )
+    runtime = _file_runtime(monkeypatch, provider)
+
+    async def scenario() -> tuple[bytes, FileOutcome]:
+        outcome = await runtime.open_file(
+            runtime.select(None)[0], _FILE_ENTITY, _FILE_PATH
+        )
+        first = await outcome.download.chunks.__anext__()
+        with pytest.raises(OSError):
+            await outcome.download.chunks.__anext__()
+        await outcome.terminate()
+        return first, outcome
+
+    first, outcome = asyncio.run(scenario())
+    assert first == b"a"
+    assert outcome.status == "success"
+    context = provider.open_file_contexts[0]
+    assert context.exited == 1
+
+
+def test_file_terminate_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _FakeProvider(
+        files={_FILE_KEY: FileDownload(filename="t.pdf", chunks=_byte_stream(b"a"))}
+    )
+    runtime = _file_runtime(monkeypatch, provider)
+
+    async def scenario() -> None:
+        outcome = await runtime.open_file(
+            runtime.select(None)[0], _FILE_ENTITY, _FILE_PATH
+        )
+        await outcome.terminate()
+        await outcome.terminate()
+        await outcome.terminate()
+
+    asyncio.run(scenario())
+    assert provider.open_file_contexts[0].exited == 1
+
+
+@pytest.mark.parametrize(
+    "download",
+    [
+        FileDownload(filename="", chunks=_byte_stream(b"a")),  # empty filename
+        FileDownload(filename=5, chunks=_byte_stream(b"a")),  # not a string
+        FileDownload(filename=None, chunks=_byte_stream(b"a")),  # missing filename
+        FileDownload(filename="t.pdf", chunks=b"not async"),  # chunks not async
+        FileDownload(filename="t.pdf", chunks=[b"a"]),  # chunks sync iterable
+        FileDownload(filename="t.pdf", chunks=None),  # chunks missing
+        FileDownload(filename="t.pdf", chunks=5),  # chunks not iterable
+        FileDownload(filename="t.pdf", chunks=_byte_stream(b"a"), mime_type=""),
+        FileDownload(filename="t.pdf", chunks=_byte_stream(b"a"), mime_type=5),
+        FileDownload(filename="t.pdf", chunks=_byte_stream(b"a"), size_bytes=True),
+        FileDownload(filename="t.pdf", chunks=_byte_stream(b"a"), size_bytes=-1),
+        FileDownload(filename="t.pdf", chunks=_byte_stream(b"a"), size_bytes=9_007_199_254_740_992),
+        FileDownload(filename="t.pdf", chunks=_byte_stream(b"a"), size_bytes="7"),
+        object(),  # not a download at all
+    ],
+    ids=[
+        "empty-filename",
+        "filename-not-a-string",
+        "filename-missing",
+        "chunks-not-async",
+        "chunks-sync-iterable",
+        "chunks-missing",
+        "chunks-not-iterable",
+        "empty-mime-type",
+        "mime-type-not-a-string",
+        "size-bool",
+        "size-negative",
+        "size-above-maximum",
+        "size-not-an-integer",
+        "not-a-download",
+    ],
+)
+def test_invalid_download_fails_the_whole_open_and_terminates(
+    monkeypatch: pytest.MonkeyPatch, download: object
+) -> None:
+    """FileDownload shape violations fail the whole open with one unscoped
+    error; the enter succeeded, so the runtime terminates the context."""
+    provider = _FakeProvider(files={_FILE_KEY: download})
+    outcome = _file_open(monkeypatch, provider)
+
+    assert outcome.status == "failed"
+    assert outcome.download is None
+    assert len(outcome.errors) == 1
+    assert outcome.errors[0].code == "provider_contract_error"
+    assert outcome.errors[0].message != ""
+    context = provider.open_file_contexts[0]
+    assert context.entered == 1
+    assert context.exited == 1
+
+
+def test_file_open_of_an_unavailable_provider_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _activated(monkeypatch, _records_json(_record(plugin="absent")))
+    (provider,) = runtime.select(None)
+    outcome = asyncio.run(
+        runtime.open_file(provider, _FILE_ENTITY, _FILE_PATH)
+    )
+
+    assert outcome.status == "failed"
+    assert outcome.download is None
+    assert outcome.errors[0].code == "provider_unavailable"
 
 
 # --------------------------------------------------------------------------
