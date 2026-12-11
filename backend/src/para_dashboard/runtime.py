@@ -16,13 +16,15 @@ side of the Provider contract (issue #22, resolving wayfinder #2/#4/#5/#10):
   mappings. Missing, ambiguous, or failing registrations and failed
   initialization make only the affected Provider unavailable; every other
   Provider stays active.
-- **Reads.** Every enumeration runs under the deployment's per-Provider
-  timeout (``PARA_PROVIDER_TIMEOUT_SECONDS``, default 15). A timeout is a
-  failure, never evidence of absence.
+- **Reads.** Every enumeration and entity-contents read runs under the
+  deployment's per-Provider timeout (``PARA_PROVIDER_TIMEOUT_SECONDS``,
+  default 15). A timeout is a failure, never evidence of absence.
 - **Validation.** Results are checked against the contract before they reach
   the API: entity categories are valid, normalized names are nonempty, and a
   Provider may report at most one entity per normalized key — colliding
-  reports are rejected together while other usable reports survive.
+  reports are rejected together while other usable reports survive. Contents
+  items are checked field by field; invalid items are dropped with a
+  section-scoped contract error while valid siblings survive.
 - **Safety.** Failures become fixed, client-safe codes and messages;
   exception text, settings, and credentials never leave the runtime — not
   even in logs, which name the Provider and the failure class, and internal
@@ -38,14 +40,22 @@ import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date, datetime
 from importlib.metadata import entry_points
 from typing import Literal
+from urllib.parse import urlsplit
 
 from para_dashboard.provider import (
     PROVIDER_ENTRY_POINT_GROUP,
     Category,
+    ContentKind,
+    EntityKey,
+    File,
+    Note,
     Provider,
     ProviderContractError,
+    Task,
+    TaskList,
     normalize_entity_name,
 )
 
@@ -162,9 +172,110 @@ class EntityListOutcome:
     errors: tuple[ListError, ...] = ()
 
 
+#: The contract's maximum reported file size (docs/openapi.yaml: File.sizeBytes
+#: maximum; a nonnegative byte count at most 9007199254740991).
+_MAX_SIZE_BYTES = 9_007_199_254_740_991
+
+_SECTIONS: tuple[ContentKind, ...] = ("files", "notes", "tasks")
+
+
+@dataclass(frozen=True, kw_only=True)
+class ContentsError:
+    """One client-safe contents error. ``section`` scopes the error to one
+    content kind; it is ``None`` for a whole-read error, which the wire
+    contract requires for results that establish nothing."""
+
+    code: IssueCode
+    message: str
+    section: ContentKind | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ContentsOutcome:
+    """The validated outcome of one Provider's entity-contents read.
+
+    ``absent`` confirms absence (the Provider returned ``None``); ``success``
+    confirms presence with no errors (the arrays may all be empty);
+    ``partial`` confirms presence and keeps the usable portion alongside
+    scoped errors; ``failed`` has errors and no usable portion, and
+    establishes neither presence nor absence.
+    """
+
+    provider_id: str
+    status: Literal["success", "partial", "failed", "absent"]
+    files: tuple[File, ...] = ()
+    notes: tuple[Note, ...] = ()
+    task_lists: tuple[TaskList, ...] = ()
+    errors: tuple[ContentsError, ...] = ()
+
+
 class _ContractViolation(Exception):
     """A Provider result violates the contract in a way that cannot be scoped
     to one entity, so the whole read fails as a contract error."""
+
+
+def _as_collection(raw: object, description: str) -> list[object]:
+    """One reported collection as a list; a value that cannot be iterated at
+    all is a violation (the fixed ``description`` never quotes the value)."""
+    try:
+        return list(raw)
+    except TypeError:
+        raise _ContractViolation(f"{description} is not a collection") from None
+
+
+def _valid_relative_path(path: str) -> bool:
+    """A nonempty, well-formed slash-delimited relative reference: no empty
+    and no ``..`` segments (the contract: a path "within an entity")."""
+    if path == "":
+        return False
+    return all(part != "" and part != ".." for part in path.split("/"))
+
+
+def _valid_optional_uri(value: object) -> bool:
+    """``None`` or an absolute URI string (the contract: Source App links,
+    when supplied, are absolute URIs)."""
+    if value is None:
+        return True
+    if not isinstance(value, str) or value == "":
+        return False
+    try:
+        return urlsplit(value).scheme != ""
+    except ValueError:
+        return False
+
+
+def _valid_timestamp(value: object) -> bool:
+    """``None`` or a timezone-aware datetime (the contract: timestamps are
+    timezone-aware)."""
+    if value is None:
+        return True
+    return isinstance(value, datetime) and value.utcoffset() is not None
+
+
+def _contents_status(
+    files: tuple[File, ...],
+    notes: tuple[Note, ...],
+    task_lists: tuple[TaskList, ...],
+    errors: list[ContentsError],
+) -> Literal["success", "partial", "failed"]:
+    """The per-Provider contents status for a validated result.
+
+    No errors is ``success`` (the entity is present even when every array is
+    empty). Errors with a surviving usable portion — surviving items, or a
+    section that was read without error even when empty — is ``partial``.
+    Errors with no usable portion (a whole-read error, or errors on every
+    section) is ``failed``, which establishes neither presence nor absence.
+    """
+    if not errors:
+        return "success"
+    if files or notes or task_lists:
+        return "partial"
+    if any(error.section is None for error in errors):
+        return "failed"
+    errored = {error.section for error in errors}
+    if set(_SECTIONS) <= errored:
+        return "failed"
+    return "partial"
 
 
 def parse_provider_records(raw: str | None) -> tuple[ProviderRecord, ...]:
@@ -397,6 +508,48 @@ class ProviderRuntime:
             return self._failed(provider.record.id, "provider_read_failed")
         return self._outcome_from_result(provider.record.id, result)
 
+    async def read_entity(
+        self, provider: ProviderSelection, entity: EntityKey
+    ) -> ContentsOutcome:
+        """Read one entity's contents from one selected Provider under the
+        per-Provider timeout.
+
+        Never raises: an unavailable Provider, a timeout, a contract
+        violation, or any other failure becomes a failed outcome with a
+        client-safe error. ``None`` from the Provider confirms absence;
+        everything else is validated by shape and rebuilt as canonical
+        contract instances before it reaches the API.
+        """
+        if isinstance(provider, UnavailableProvider):
+            return self._failed_contents(provider.record.id, "provider_unavailable")
+        try:
+            async with asyncio.timeout(self._timeout_seconds):
+                result = await provider.instance.read_entity(entity)
+        except TimeoutError:
+            logger.warning(
+                "Provider '%s' entity contents read timed out after %ss.",
+                provider.record.id,
+                self._timeout_seconds,
+            )
+            return self._failed_contents(provider.record.id, "provider_timeout")
+        except ProviderContractError as exc:
+            logger.warning(
+                "Provider '%s' entity contents read reported a contract violation (%s).",
+                provider.record.id,
+                type(exc).__name__,
+            )
+            return self._failed_contents(provider.record.id, "provider_contract_error")
+        except Exception as exc:
+            logger.warning(
+                "Provider '%s' entity contents read failed (%s).",
+                provider.record.id,
+                type(exc).__name__,
+            )
+            return self._failed_contents(provider.record.id, "provider_read_failed")
+        if result is None:
+            return ContentsOutcome(provider_id=provider.record.id, status="absent")
+        return self._contents_from_result(provider.record.id, result)
+
     async def aclose(self) -> None:
         """Close every initialized instance at shutdown, in configuration
         order. A failing close is logged and does not stop the others."""
@@ -542,3 +695,267 @@ class ProviderRuntime:
                 "issue entity name normalizes to the empty string"
             )
         return category, normalized
+
+    def _failed_contents(self, provider_id: str, code: IssueCode) -> ContentsOutcome:
+        return ContentsOutcome(
+            provider_id=provider_id,
+            status="failed",
+            errors=(
+                ContentsError(code=code, message=_SAFE_MESSAGES[code]),
+            ),
+        )
+
+    def _contents_from_result(
+        self, provider_id: str, result: object
+    ) -> ContentsOutcome:
+        try:
+            files, notes, task_lists, errors = self._validate_contents(result)
+        except _ContractViolation as exc:
+            logger.warning(
+                "Provider '%s' returned an unusable contents result: %s",
+                provider_id,
+                exc,
+            )
+            return self._failed_contents(provider_id, "provider_contract_error")
+        return ContentsOutcome(
+            provider_id=provider_id,
+            status=_contents_status(files, notes, task_lists, errors),
+            files=files,
+            notes=notes,
+            task_lists=task_lists,
+            errors=tuple(errors),
+        )
+
+    def _validate_contents(
+        self, result: object
+    ) -> tuple[tuple[File, ...], tuple[Note, ...], tuple[TaskList, ...], list[ContentsError]]:
+        """Validate one contents result structurally against the contract.
+
+        Plugins are independent distributions, so the result is checked by
+        shape, not by class, and every surviving item is rebuilt as the
+        canonical contract instance. Invalid individual items are dropped —
+        one section-scoped contract error per affected section, while valid
+        siblings survive. A violation that cannot be scoped raises
+        :class:`_ContractViolation` and discards the whole result.
+        """
+        raw_files = getattr(result, "files", None)
+        raw_notes = getattr(result, "notes", None)
+        raw_task_lists = getattr(result, "task_lists", None)
+        raw_issues = getattr(result, "issues", None)
+        if (
+            raw_files is None
+            or raw_notes is None
+            or raw_task_lists is None
+            or raw_issues is None
+        ):
+            raise _ContractViolation(
+                "result has no files/notes/task_lists/issues collections"
+            )
+
+        files, files_dropped = self._validate_files(raw_files)
+        notes, notes_dropped = self._validate_notes(raw_notes)
+        task_lists, task_lists_dropped = self._validate_task_lists(raw_task_lists)
+
+        errors: list[ContentsError] = []
+        for section, dropped in (
+            ("files", files_dropped),
+            ("notes", notes_dropped),
+            ("tasks", task_lists_dropped),
+        ):
+            if dropped:
+                errors.append(
+                    ContentsError(
+                        code="provider_contract_error",
+                        message=_SAFE_MESSAGES["provider_contract_error"],
+                        section=section,
+                    )
+                )
+
+        issues = _as_collection(raw_issues, "issues")
+        for issue in issues:
+            section = getattr(issue, "section", None)
+            if section not in _SECTIONS:
+                raise _ContractViolation("an issue reports an unknown section")
+            kind = getattr(issue, "kind", None)
+            if kind == "read_failed":
+                code: IssueCode = "provider_read_failed"
+            elif kind == "contract_error":
+                code = "provider_contract_error"
+            else:
+                raise _ContractViolation("an issue reports an unknown kind")
+            errors.append(
+                ContentsError(
+                    code=code,
+                    message=_SAFE_MESSAGES[code],
+                    section=section,
+                )
+            )
+        return files, notes, task_lists, errors
+
+    def _validate_files(self, raw: object) -> tuple[tuple[File, ...], bool]:
+        items = _as_collection(raw, "files")
+        kept: list[File] = []
+        dropped = False
+        for item in items:
+            validated = self._validate_file(item)
+            if validated is None:
+                dropped = True
+            else:
+                kept.append(validated)
+        return tuple(kept), dropped
+
+    def _validate_notes(self, raw: object) -> tuple[tuple[Note, ...], bool]:
+        items = _as_collection(raw, "notes")
+        kept: list[Note] = []
+        dropped = False
+        for item in items:
+            validated = self._validate_note(item)
+            if validated is None:
+                dropped = True
+            else:
+                kept.append(validated)
+        return tuple(kept), dropped
+
+    def _validate_task_lists(
+        self, raw: object
+    ) -> tuple[tuple[TaskList, ...], bool]:
+        lists = _as_collection(raw, "task_lists")
+        kept: list[TaskList] = []
+        dropped = False
+        for entry in lists:
+            validated = self._validate_task_list(entry)
+            if validated is None:
+                dropped = True
+            else:
+                task_list, list_dropped = validated
+                if list_dropped:
+                    dropped = True
+                kept.append(task_list)
+        return tuple(kept), dropped
+
+    def _validate_task_list(self, entry: object) -> tuple[TaskList, bool] | None:
+        """One reported task list as ``(list, dropped)``: invalid tasks are
+        dropped while a list with a valid name survives. A list the dashboard
+        cannot represent at all is ``None``."""
+        name = getattr(entry, "name", None)
+        if not isinstance(name, str):
+            return None
+        raw_tasks = getattr(entry, "tasks", None)
+        if raw_tasks is None:
+            return None
+        try:
+            tasks = list(raw_tasks)
+        except TypeError:
+            return None
+        kept: list[Task] = []
+        dropped = False
+        for task in tasks:
+            validated = self._validate_task(task)
+            if validated is None:
+                dropped = True
+            else:
+                kept.append(validated)
+        return TaskList(name=name, tasks=tuple(kept)), dropped
+
+    def _validate_task(self, task: object) -> Task | None:
+        """One reported task, validated recursively; an invalid descendant
+        invalidates its ancestors."""
+        common = self._validate_item_fields(task)
+        if common is None:
+            return None
+        title, relative_path, source_url, created_at, last_modified_at = common
+        status = getattr(task, "status", None)
+        if status not in ("open", "completed"):
+            return None
+        due_date = getattr(task, "due_date", None)
+        if due_date is not None and (
+            # A due date is a calendar date, not a timestamp; datetime is a
+            # date subclass, so it is excluded explicitly.
+            isinstance(due_date, datetime) or not isinstance(due_date, date)
+        ):
+            return None
+        raw_children = getattr(task, "children", None)
+        if raw_children is None:
+            return None
+        try:
+            children = list(raw_children)
+        except TypeError:
+            return None
+        kept: list[Task] = []
+        for child in children:
+            validated = self._validate_task(child)
+            if validated is None:
+                return None
+            kept.append(validated)
+        return Task(
+            title=title,
+            relative_path=relative_path,
+            source_url=source_url,
+            created_at=created_at,
+            last_modified_at=last_modified_at,
+            status=status,
+            due_date=due_date,
+            children=tuple(kept),
+        )
+
+    def _validate_file(self, item: object) -> File | None:
+        common = self._validate_item_fields(item)
+        if common is None:
+            return None
+        title, relative_path, source_url, created_at, last_modified_at = common
+        size_bytes = getattr(item, "size_bytes", None)
+        if size_bytes is not None:
+            # bool is an int subclass, but JSON true is not an integer.
+            if isinstance(size_bytes, bool) or not isinstance(size_bytes, int):
+                return None
+            if size_bytes < 0 or size_bytes > _MAX_SIZE_BYTES:
+                return None
+        mime_type = getattr(item, "mime_type", None)
+        if mime_type is not None and (
+            not isinstance(mime_type, str) or mime_type == ""
+        ):
+            return None
+        return File(
+            title=title,
+            relative_path=relative_path,
+            source_url=source_url,
+            created_at=created_at,
+            last_modified_at=last_modified_at,
+            size_bytes=size_bytes,
+            mime_type=mime_type,
+        )
+
+    def _validate_note(self, item: object) -> Note | None:
+        common = self._validate_item_fields(item)
+        if common is None:
+            return None
+        title, relative_path, source_url, created_at, last_modified_at = common
+        return Note(
+            title=title,
+            relative_path=relative_path,
+            source_url=source_url,
+            created_at=created_at,
+            last_modified_at=last_modified_at,
+        )
+
+    def _validate_item_fields(
+        self, item: object
+    ) -> tuple[str, str, str | None, datetime | None, datetime | None] | None:
+        """The shared Item fields of one contribution as a tuple, or ``None``
+        when the item is invalid."""
+        title = getattr(item, "title", None)
+        relative_path = getattr(item, "relative_path", None)
+        if not isinstance(title, str):
+            return None
+        if not isinstance(relative_path, str) or not _valid_relative_path(
+            relative_path
+        ):
+            return None
+        source_url = getattr(item, "source_url", None)
+        if not _valid_optional_uri(source_url):
+            return None
+        created_at = getattr(item, "created_at", None)
+        last_modified_at = getattr(item, "last_modified_at", None)
+        if not _valid_timestamp(created_at) or not _valid_timestamp(last_modified_at):
+            return None
+        return title, relative_path, source_url, created_at, last_modified_at
