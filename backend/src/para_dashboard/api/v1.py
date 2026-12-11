@@ -5,11 +5,14 @@ Provider runtime (#22): the start line lists the selected Providers (including
 unavailable ones), result lines follow in completion order, and the end line
 carries the documented status.
 
-Contents and item reads stay transitional until #23: the contents route
-lists the selected Providers on its start line but reads nothing from them,
-so it confirms neither presence nor absence and ends ``absent``; item routes
-resolve a configured Provider ID to ``provider_unavailable`` (item reads are
-not served yet) and an unknown ID to ``provider_not_found``.
+``GET /{category}/{entityRef}`` reads one entity's contents from every
+selected Provider (#23), including Providers that did not list it: each
+result line carries the documented contents shape in completion order, and
+the end line reports success, partial, failed, or confirmed absence. Note
+bodies and file contents are not read here.
+
+File downloads and note bodies read only the owning Provider (#23) and map
+every Provider failure code to its documented status.
 """
 
 from __future__ import annotations
@@ -18,8 +21,10 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
 from typing import Literal, get_args
+from urllib.parse import quote
 
 from litestar import Request, Response, Router, get
+from litestar.background_tasks import BackgroundTask
 from litestar.params import FromPath
 from litestar.response import Stream
 
@@ -28,16 +33,30 @@ from para_dashboard.api.references import (
     InvalidReferenceError,
     decode_relative_path,
     decode_segment,
+    encode_relative_path,
     encode_segment,
 )
-from para_dashboard.provider import Category, normalize_entity_name
+from para_dashboard.provider import (
+    Category,
+    EntityKey,
+    File,
+    Item,
+    Note,
+    Task,
+    TaskList,
+    normalize_entity_name,
+)
 from para_dashboard.runtime import (
     ActiveProvider,
+    ContentsError,
+    ContentsOutcome,
     EntityListOutcome,
+    IssueCode,
     ListError,
     ListedEntity,
     ProviderRuntime,
     ProviderSelection,
+    ReadError,
 )
 
 _CATEGORIES = frozenset(get_args(Category))
@@ -48,7 +67,18 @@ _ENTITY_REF_DETAIL = "entityRef must be the canonical encoding of a nonempty ent
 _PROVIDER_ID_DETAIL = "providerId must be the canonical encoding of a Provider ID."
 _RELATIVE_PATH_DETAIL = "relativePath must be one or more canonical path segments."
 _UNKNOWN_PROVIDER_DETAIL = "No configured Provider matches the request."
-_ITEM_READ_DETAIL = "Item reads are not served by this dashboard version."
+_FILE_NOT_FOUND_DETAIL = "The owning Provider confirmed the file does not exist."
+_NOTE_NOT_FOUND_DETAIL = "The owning Provider confirmed the note does not exist."
+
+#: The documented HTTP status per Provider failure code on an item route:
+#: 502 carries both a failed read and a contract violation, 503 the
+#: unavailable Provider, 504 the timeout.
+_ITEM_FAILURE_STATUSES: dict[IssueCode, int] = {
+    "provider_read_failed": 502,
+    "provider_contract_error": 502,
+    "provider_unavailable": 503,
+    "provider_timeout": 504,
+}
 
 
 class _InvalidProviderFilter(Exception):
@@ -189,57 +219,232 @@ async def _entity_stream(
     yield _json_line({"type": "end", "status": _list_end_status(outcomes)})
 
 
-def _validate_entity_params(category: str, entity_ref: str) -> Response | None:
-    """Validate the ``category`` and ``entityRef`` route parameters."""
+def _validate_entity_params(category: str, entity_ref: str) -> tuple[str | None, Response | None]:
+    """Validate the ``category`` and ``entityRef`` route parameters.
+
+    Returns the decoded entity name and ``None``, or ``None`` and a problem
+    response.
+    """
     if category not in _CATEGORIES:
-        return problem_response(400, "invalid_request", _CATEGORY_DETAIL)
+        return None, problem_response(400, "invalid_request", _CATEGORY_DETAIL)
     try:
         name = decode_segment(entity_ref)
     except InvalidReferenceError:
-        return problem_response(400, "invalid_request", _ENTITY_REF_DETAIL)
+        return None, problem_response(400, "invalid_request", _ENTITY_REF_DETAIL)
     if normalize_entity_name(name) == "":
-        return problem_response(400, "invalid_request", _ENTITY_REF_DETAIL)
-    return None
+        return None, problem_response(400, "invalid_request", _ENTITY_REF_DETAIL)
+    return name, None
+
+
+def _item_fields(item: Item) -> dict[str, object]:
+    """The shared ``Item`` fields on the wire; the optional fields appear
+    only when the Provider reported them."""
+    fields: dict[str, object] = {
+        "title": item.title,
+        "relativePath": item.relative_path,
+    }
+    if item.source_url is not None:
+        fields["sourceUrl"] = item.source_url
+    if item.created_at is not None:
+        fields["createdAt"] = item.created_at.isoformat()
+    if item.last_modified_at is not None:
+        fields["lastModifiedAt"] = item.last_modified_at.isoformat()
+    return fields
+
+
+def _file_line(file: File, download_url: str) -> dict[str, object]:
+    """One contents file on the wire."""
+    line = _item_fields(file)
+    line["downloadUrl"] = download_url
+    if file.size_bytes is not None:
+        line["sizeBytes"] = file.size_bytes
+    if file.mime_type is not None:
+        line["mimeType"] = file.mime_type
+    return line
+
+
+def _note_line(note: Note, body_url: str) -> dict[str, object]:
+    """One contents note on the wire."""
+    return {**_item_fields(note), "bodyUrl": body_url}
+
+
+def _task_line(task: Task) -> dict[str, object]:
+    """One task on the wire, recursing into its children."""
+    line = _item_fields(task)
+    line["status"] = task.status
+    if task.due_date is not None:
+        line["dueDate"] = task.due_date.isoformat()
+    line["children"] = [_task_line(child) for child in task.children]
+    return line
+
+
+def _task_list_line(task_list: TaskList) -> dict[str, object]:
+    """One task list on the wire."""
+    return {
+        "name": task_list.name,
+        "tasks": [_task_line(task) for task in task_list.tasks],
+    }
+
+
+def _contents_error_line(error: ContentsError) -> dict[str, object]:
+    """One contents error on the wire; ``section`` appears only when the
+    error is scoped to one content kind."""
+    line: dict[str, object] = {"code": error.code, "message": error.message}
+    if error.section is not None:
+        line["section"] = error.section
+    return line
+
+
+def _contents_result_line(
+    outcome: ContentsOutcome, category: str, entity_ref: str
+) -> dict[str, object]:
+    """One Provider's contents result on the wire. Item URLs address the
+    owning Provider by the canonical encoding of its ID and the item by the
+    canonical encoding of its relative path."""
+    provider_ref = encode_segment(outcome.provider_id)
+    base = f"/api/v1/{category}/{entity_ref}"
+    return {
+        "type": "provider",
+        "providerId": outcome.provider_id,
+        "status": outcome.status,
+        "files": [
+            _file_line(
+                file,
+                f"{base}/files/{provider_ref}/{encode_relative_path(file.relative_path)}",
+            )
+            for file in outcome.files
+        ],
+        "notes": [
+            _note_line(
+                note,
+                f"{base}/notes/{provider_ref}/{encode_relative_path(note.relative_path)}",
+            )
+            for note in outcome.notes
+        ],
+        "taskLists": [_task_list_line(task_list) for task_list in outcome.task_lists],
+        "errors": [_contents_error_line(error) for error in outcome.errors],
+    }
+
+
+def _contents_end_status(
+    outcomes: Sequence[ContentsOutcome],
+) -> Literal["success", "partial", "failed", "absent"]:
+    """The contents route's end status: no Providers is ``absent``; every
+    selected Provider failed is ``failed``; any Provider error is
+    ``partial`` — including when every other Provider confirmed absence;
+    otherwise ``success`` when any Provider reported the entity (even if
+    empty) and ``absent`` when all confirmed absence."""
+    if not outcomes:
+        return "absent"
+    if all(outcome.status == "failed" for outcome in outcomes):
+        return "failed"
+    if any(outcome.status in ("failed", "partial") for outcome in outcomes):
+        return "partial"
+    if any(outcome.status == "success" for outcome in outcomes):
+        return "success"
+    return "absent"
+
+
+async def _contents_stream(
+    runtime: ProviderRuntime,
+    selection: tuple[ProviderSelection, ...],
+    category: str,
+    entity_ref: str,
+    entity_name: str,
+) -> AsyncIterator[str]:
+    """The contents stream: the start line, one result line per selected
+    Provider in completion order, then the end line. Every selected Provider
+    is read fresh, including Providers that did not list the entity."""
+    yield _json_line(
+        {
+            "type": "start",
+            "providers": [_provider_summary(provider) for provider in selection],
+        }
+    )
+    entity: EntityKey = (category, entity_name)
+    tasks = [
+        asyncio.ensure_future(runtime.read_entity(provider, entity))
+        for provider in selection
+    ]
+    outcomes: list[ContentsOutcome] = []
+    try:
+        for task in asyncio.as_completed(tasks):
+            outcome = await task
+            outcomes.append(outcome)
+            yield _json_line(_contents_result_line(outcome, category, entity_ref))
+    finally:
+        # A client disconnect closes the generator mid-stream: cancel
+        # whatever has not completed so no read outlives its stream.
+        pending = [task for task in tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    yield _json_line({"type": "end", "status": _contents_end_status(outcomes)})
 
 
 def _item_params(
     category: str, entity_ref: str, provider_id: str, relative_path: str
-) -> tuple[str | None, Response | None]:
+) -> tuple[str | None, str | None, str | None, Response | None]:
     """Validate all four item route parameters, in documented order.
 
-    Returns the decoded Provider ID and ``None``, or ``None`` and a problem
-    response.
+    Returns the decoded Provider ID, the decoded entity name, the decoded
+    relative path, and ``None``, or three ``None``s and a problem response.
+    The entity name reaches the runtime as decoded: Providers normalize per
+    the contract, and the request's ``entityRef`` is already canonical.
     """
-    error = _validate_entity_params(category, entity_ref)
+    entity_name, error = _validate_entity_params(category, entity_ref)
     if error is not None:
-        return None, error
+        return None, None, None, error
     try:
         provider_id_value = decode_segment(provider_id)
     except InvalidReferenceError:
-        return None, problem_response(400, "invalid_request", _PROVIDER_ID_DETAIL)
+        return None, None, None, problem_response(400, "invalid_request", _PROVIDER_ID_DETAIL)
     if provider_id_value == "":
-        return None, problem_response(400, "invalid_request", _PROVIDER_ID_DETAIL)
+        return None, None, None, problem_response(400, "invalid_request", _PROVIDER_ID_DETAIL)
     try:
         # The path converter captures the remainder with its leading slash.
-        decode_relative_path(relative_path.removeprefix("/"))
+        relative_path_value = decode_relative_path(relative_path.removeprefix("/"))
     except InvalidReferenceError:
-        return None, problem_response(400, "invalid_request", _RELATIVE_PATH_DETAIL)
-    return provider_id_value, None
+        return None, None, None, problem_response(400, "invalid_request", _RELATIVE_PATH_DETAIL)
+    return provider_id_value, entity_name, relative_path_value, None
 
 
-def _item_provider_response(
+def _item_provider(
     request: Request, provider_id_value: str
-) -> Response:
-    """Resolve the owning Provider for an item read.
-
-    Transitional until #23: item reads are not served yet, so a configured
-    Provider reports ``provider_unavailable`` and an unknown ID reports
-    ``provider_not_found``.
-    """
+) -> tuple[ProviderSelection | None, Response | None]:
+    """Resolve the owning Provider for an item read: the configured Provider
+    with this ID, or a ``provider_not_found`` problem."""
     runtime: ProviderRuntime = request.app.state["provider_runtime"]
-    if runtime.find(provider_id_value) is None:
-        return problem_response(404, "provider_not_found", _UNKNOWN_PROVIDER_DETAIL)
-    return problem_response(503, "provider_unavailable", _ITEM_READ_DETAIL)
+    selection = runtime.select(provider_id_value)
+    if not selection:
+        return None, problem_response(404, "provider_not_found", _UNKNOWN_PROVIDER_DETAIL)
+    return selection[0], None
+
+
+def _item_failure_response(errors: tuple[ReadError, ...]) -> Response:
+    """The documented problem response for a failed item read. A failed
+    outcome carries exactly one error; its code selects the status."""
+    (error,) = errors
+    return problem_response(_ITEM_FAILURE_STATUSES[error.code], error.code, error.message)
+
+
+def _content_disposition(filename: str) -> str:
+    """An attachment disposition with a safely encoded filename (RFC 6266).
+
+    A printable-ASCII filename without quotes or backslashes uses the simple
+    ``filename`` form; any other filename falls back to underscores in the
+    ``filename`` parameter for clients that ignore the UTF-8 ``filename*``
+    form, which carries the percent-encoded original.
+    """
+
+    def _safe(char: str) -> bool:
+        return 0x20 <= ord(char) <= 0x7E and char not in '"\\'
+
+    if filename and all(_safe(char) for char in filename):
+        return f'attachment; filename="{filename}"'
+    fallback = "".join(char if _safe(char) else "_" for char in filename)
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
 @get("/entities")
@@ -265,27 +470,24 @@ async def read_entity(
 ) -> Response:
     """Read file metadata, note metadata, and task lists for one entity.
 
-    Transitional until #23: the start line lists the selected Providers, but
-    no Provider is read yet, so nothing confirms presence or absence and the
-    read ends ``absent``.
+    Every selected Provider is read fresh on open, including Providers that
+    did not list the entity; note bodies and file contents are not read.
     """
-    error = _validate_entity_params(category, entity_ref)
+    entity_name, error = _validate_entity_params(category, entity_ref)
     if error is not None:
         return error
     selection, error = _resolved_selection(request)
     if error is not None:
         return error
-    body = "".join(
-        _json_line(line)
-        for line in (
-            {
-                "type": "start",
-                "providers": [_provider_summary(provider) for provider in selection],
-            },
-            {"type": "end", "status": "absent"},
-        )
+    # Item URLs address the entity by the canonical encoding of its
+    # normalized name — the same ``entityRef`` the list stream emits.
+    canonical_ref = encode_segment(normalize_entity_name(entity_name))
+    runtime: ProviderRuntime = request.app.state["provider_runtime"]
+    return Stream(
+        _contents_stream(runtime, selection, category, canonical_ref, entity_name),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store"},
     )
-    return no_store_response(body, "application/x-ndjson")
 
 
 @get("/{category:str}/{entity_ref:str}/files/{provider_id:str}/{relative_path:path}")
@@ -297,12 +499,40 @@ async def download_file(
     relative_path: FromPath[str],
 ) -> Response:
     """Download one file as an attachment."""
-    provider_id_value, error = _item_params(
+    provider_id_value, entity_name, relative_path_value, error = _item_params(
         category, entity_ref, provider_id, relative_path
     )
     if error is not None:
         return error
-    return _item_provider_response(request, provider_id_value)
+    provider, error = _item_provider(request, provider_id_value)
+    if error is not None:
+        return error
+    runtime: ProviderRuntime = request.app.state["provider_runtime"]
+    outcome = await runtime.open_file(
+        provider, (category, entity_name), relative_path_value
+    )
+    if outcome.status == "absent":
+        return problem_response(404, "file_not_found", _FILE_NOT_FOUND_DETAIL)
+    if outcome.status == "failed":
+        return _item_failure_response(outcome.errors)
+    download = outcome.download
+    if download is None:  # pragma: no cover - a success outcome always carries one
+        raise RuntimeError("file read succeeded without a download")
+    headers: dict[str, str] = {
+        "Cache-Control": "no-store",
+        "Content-Disposition": _content_disposition(download.filename),
+    }
+    if download.size_bytes is not None:
+        headers["Content-Length"] = str(download.size_bytes)
+    return Stream(
+        download.chunks,
+        media_type=download.mime_type or "application/octet-stream",
+        headers=headers,
+        # The response lifecycle owns termination too: a disconnect ends the
+        # transfer, and the background task exits the Provider's context
+        # exactly once (the runtime's handle is idempotent).
+        background=BackgroundTask(outcome.terminate),
+    )
 
 
 @get("/{category:str}/{entity_ref:str}/notes/{provider_id:str}/{relative_path:path}")
@@ -314,12 +544,28 @@ async def read_note_body(
     relative_path: FromPath[str],
 ) -> Response:
     """Read one note's Obsidian Markdown."""
-    provider_id_value, error = _item_params(
+    provider_id_value, entity_name, relative_path_value, error = _item_params(
         category, entity_ref, provider_id, relative_path
     )
     if error is not None:
         return error
-    return _item_provider_response(request, provider_id_value)
+    provider, error = _item_provider(request, provider_id_value)
+    if error is not None:
+        return error
+    runtime: ProviderRuntime = request.app.state["provider_runtime"]
+    outcome = await runtime.read_note(
+        provider, (category, entity_name), relative_path_value
+    )
+    if outcome.status == "absent":
+        return problem_response(404, "note_not_found", _NOTE_NOT_FOUND_DETAIL)
+    if outcome.status == "failed":
+        return _item_failure_response(outcome.errors)
+    if outcome.markdown is None:  # pragma: no cover - a success outcome always carries one
+        raise RuntimeError("note read succeeded without a body")
+    return no_store_response(
+        json.dumps({"markdown": outcome.markdown}, separators=(",", ":")),
+        "application/json",
+    )
 
 
 v1_router = Router(

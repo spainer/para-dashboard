@@ -19,28 +19,40 @@ in development and tests:
 - ``collide-mate``: reports ``collide``'s colliding key cleanly, so a test
   can show one Provider's collision does not hide another's match.
 - ``issue``: one entity-level read failure alongside usable entities.
-- ``slow``: enumerates only after a long wait, to exercise read timeouts.
+- ``slow``: enumerates and reads contents only after a long wait, to
+  exercise read timeouts.
 - ``broken``: the factory itself fails, to exercise activation isolation.
 - ``blank-name`` / ``bad-category``: results the dashboard cannot represent,
   to exercise contract-violation handling.
 
+Item reads are served deterministically (issue #23). Every entity a variant
+knows reports fixed contents — one file, two notes, one task list — and the
+documented item paths open or read from it: ``Files/Checklist.pdf`` (a full
+download), ``Files/Plain.bin`` and ``Files/Dossier.bin`` (downloads the
+contents do not list — the contract requires listed files to be downloadable,
+not the reverse), ``Notes/Index.md`` (a body) and ``Notes/Empty.md`` (the
+valid empty body). Five further variants pin the item-read failure modes
+through HTTP: ``item-absent`` (every read confirms absence), ``item-fail``
+(every read fails), ``item-slow`` (every read waits past the deployment
+timeout), ``item-contract`` (results the dashboard cannot use), and
+``item-abort`` (a file stream that fails after its first block).
+
 The contract declarations below mirror ``docs/provider-interface.md`` (the
 oracle). A plugin is an independent distribution, so it carries its own copy
 rather than importing the dashboard package.
-
-Item reads (entity contents, notes, file downloads) belong to later slices
-(#23–#25); they fail loudly here rather than returning fabricated data.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
+import unicodedata
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import date, datetime, timezone
 
 # --------------------------------------------------------------------------
-# Contract declarations mirrored from docs/provider-interface.md. Only the
-# enumeration shapes this slice needs are copied; the rest arrive with the
-# contents slices.
+# Contract declarations mirrored from docs/provider-interface.md.
 # --------------------------------------------------------------------------
 
 
@@ -54,6 +66,72 @@ class EntityIssue:
 class EntityList:
     entities: tuple[tuple[str, str], ...] = ()  # (category, entity name) pairs
     issues: tuple[EntityIssue, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class SectionIssue:
+    section: str  # "files" | "notes" | "tasks"
+    kind: str = "read_failed"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Item:
+    title: str
+    relative_path: str
+    source_url: str | None = None
+    created_at: datetime | None = None
+    last_modified_at: datetime | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class File(Item):
+    size_bytes: int | None = None
+    mime_type: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Note(Item):
+    pass
+
+
+@dataclass(frozen=True, kw_only=True)
+class Task(Item):
+    status: str  # "open" | "completed"
+    due_date: date | None = None
+    children: tuple[Task, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class TaskList:
+    name: str
+    tasks: tuple[Task, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class EntityContents:
+    files: tuple[File, ...] = ()
+    notes: tuple[Note, ...] = ()
+    task_lists: tuple[TaskList, ...] = ()
+    issues: tuple[SectionIssue, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class FileDownload:
+    filename: str
+    chunks: AsyncIterator[bytes]
+    mime_type: str | None = None
+    size_bytes: int | None = None
+
+
+_WHITESPACE_RUN = re.compile(r"\s+")
+
+
+def normalize_entity_name(name: str) -> str:
+    """The contract's single entity-name normalization (mirrored from
+    docs/provider-interface.md: NFC, case folding, whitespace collapse)."""
+    folded = unicodedata.normalize("NFC", name).casefold()
+    collapsed = _WHITESPACE_RUN.sub(" ", folded).strip(" ")
+    return unicodedata.normalize("NFC", collapsed)
 
 
 # --------------------------------------------------------------------------
@@ -112,11 +190,146 @@ _VARIANT_DATA: dict[str, tuple[tuple[tuple[str, str], ...], tuple[EntityIssue, .
     "slow": (_ALPHA, ()),
     "blank-name": (_BLANK_NAME, ()),
     "bad-category": (_BAD_CATEGORY, ()),
+    # Item-behavior variants: enumeration stays clean; the item reads pin
+    # failure modes (see _ITEM_BEHAVIOR).
+    "item-absent": ((), ()),
+    "item-fail": ((), ()),
+    "item-slow": ((), ()),
+    "item-contract": ((), ()),
+    "item-abort": ((), ()),
 }
 
 #: The variants the factory accepts. ``broken`` fails before any instance
 #: exists, so it is not in the data map.
 _VARIANTS = frozenset(_VARIANT_DATA) | {"broken"}
+
+#: variant -> item-read behavior. Unlisted variants serve the deterministic
+#: contents below; the listed ones fail, hang, or violate the contract on
+#: purpose so HTTP tests can pin every documented outcome.
+_ITEM_BEHAVIOR: dict[str, str] = {
+    "item-absent": "absent",
+    "item-fail": "fail",
+    "item-slow": "slow",
+    "item-contract": "contract",
+    "item-abort": "abort",
+}
+
+# --------------------------------------------------------------------------
+# Deterministic item data.
+# --------------------------------------------------------------------------
+
+_CHECKLIST_BYTES = b"Sample checklist bytes served by the PARA dashboard.\n"
+_PLAIN_BYTES = b"plain sample bytes\n"
+_DOSSIER_BYTES = b"dossier bytes\n"
+
+_FILE_PATH = "Files/Checklist.pdf"
+_PLAIN_FILE_PATH = "Files/Plain.bin"
+_DOSSIER_FILE_PATH = "Files/Dossier.bin"
+_NOTE_INDEX_PATH = "Notes/Index.md"
+_NOTE_EMPTY_PATH = "Notes/Empty.md"
+
+_CREATED_AT = datetime(2024, 1, 15, 9, 30, tzinfo=timezone.utc)
+_LAST_MODIFIED_AT = datetime(2024, 2, 20, 16, 45, tzinfo=timezone.utc)
+_DUE_DATE = date(2024, 3, 1)
+
+
+def _entity_contents(name: str) -> EntityContents:
+    """The fixed contents of one known entity (``name`` is the variant's
+    original display spelling)."""
+    return EntityContents(
+        files=(
+            File(
+                title=f"{name} Checklist",
+                relative_path=_FILE_PATH,
+                source_url="sample://files/checklist",
+                created_at=_CREATED_AT,
+                last_modified_at=_LAST_MODIFIED_AT,
+                size_bytes=len(_CHECKLIST_BYTES),
+                mime_type="application/pdf",
+            ),
+        ),
+        notes=(
+            Note(title=f"{name} Index", relative_path=_NOTE_INDEX_PATH),
+            Note(title=f"{name} Empty", relative_path=_NOTE_EMPTY_PATH),
+        ),
+        task_lists=(
+            TaskList(
+                name=f"{name} Tasks",
+                tasks=(
+                    Task(
+                        title="First step",
+                        relative_path="Tasks/first-step.md",
+                        status="open",
+                        due_date=_DUE_DATE,
+                        children=(
+                            Task(
+                                title="Nested detail",
+                                relative_path="Tasks/nested-detail.md",
+                                status="completed",
+                            ),
+                        ),
+                    ),
+                    Task(
+                        title="Second step",
+                        relative_path="Tasks/second-step.md",
+                        status="completed",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def _note_body(name: str, relative_path: str) -> str:
+    """The deterministic Markdown body of one known note."""
+    return f"# {name}\n\nDeterministic sample body for {relative_path}.\n"
+
+
+async def _chunk_stream(
+    *blocks: bytes,
+    fail_after: int | None = None,
+    fail_error: BaseException | None = None,
+) -> AsyncIterator[bytes]:
+    """One deterministic chunk stream, optionally failing after a block."""
+    for index, block in enumerate(blocks):
+        yield block
+        if fail_after == index and fail_error is not None:
+            raise fail_error
+
+
+class _SampleFileContext:
+    """The asynchronous context manager ``open_file`` returns.
+
+    It records its lifecycle so HTTP tests can prove the dashboard
+    terminates the Provider's context after the response — normally, after
+    an abort, or after a failed open that followed a successful enter.
+    """
+
+    def __init__(
+        self,
+        download: FileDownload | None,
+        *,
+        enter_delay: float = 0.0,
+        enter_raises: bool = False,
+    ) -> None:
+        self._download = download
+        self._enter_delay = enter_delay
+        self._enter_raises = enter_raises
+        self.entered = 0
+        self.exited = 0
+
+    async def __aenter__(self) -> FileDownload | None:
+        self.entered += 1
+        if self._enter_delay > 0:
+            await asyncio.sleep(self._enter_delay)
+        if self._enter_raises:
+            raise RuntimeError("sample file open failed on purpose")
+        return self._download
+
+    async def __aexit__(
+        self, exc_type: object, exc: object, traceback: object
+    ) -> None:
+        self.exited += 1
 
 
 class SampleProvider:
@@ -125,6 +338,9 @@ class SampleProvider:
     def __init__(self, variant: str) -> None:
         self._variant = variant
         self.closed = False
+        #: Every context ``open_file`` handed out, in order; tests inspect
+        #: the enter/exit lifecycle through the deployed instance.
+        self.opened_files: list[_SampleFileContext] = []
 
     @property
     def source_app_name(self) -> str:
@@ -134,6 +350,10 @@ class SampleProvider:
     def capabilities(self) -> frozenset[str]:
         return frozenset({"files", "notes", "tasks"})
 
+    @property
+    def _item_behavior(self) -> str:
+        return _ITEM_BEHAVIOR.get(self._variant, "serve")
+
     async def list_entities(self) -> EntityList:
         if self._variant == "slow":
             # The dashboard's per-Provider read timeout cancels this wait;
@@ -142,27 +362,134 @@ class SampleProvider:
         entities, issues = _VARIANT_DATA[self._variant]
         return EntityList(entities=entities, issues=issues)
 
-    async def read_entity(self, entity: tuple[str, str]) -> None:
-        raise RuntimeError(
-            "item reads belong to later slices (#23-#25); "
-            "the sample Provider does not serve them"
-        )
+    async def read_entity(self, entity: tuple[str, str]) -> EntityContents | None:
+        if self._variant == "slow":
+            # The dashboard's per-Provider read timeout cancels this wait;
+            # a deployment without a timeout waits an hour on purpose.
+            await asyncio.sleep(3600)
+        behavior = self._item_behavior
+        if behavior == "absent":
+            return None
+        if behavior == "fail":
+            raise RuntimeError("sample entity contents read failed on purpose")
+        if behavior == "slow":
+            await asyncio.sleep(3600)
+            return None  # unreachable: the dashboard's timeout cancels the wait
+        if behavior == "contract":
+            # One valid file survives; the second cannot be represented
+            # (an empty relative path), so the dashboard drops it with a
+            # section-scoped contract error.
+            return EntityContents(
+                files=(
+                    File(
+                        title="Sample Checklist",
+                        relative_path=_FILE_PATH,
+                        size_bytes=len(_CHECKLIST_BYTES),
+                        mime_type="application/pdf",
+                    ),
+                    File(title="Broken file", relative_path=""),
+                ),
+            )
+        found = self._find_entity(entity)
+        return _entity_contents(found) if found is not None else None
 
     async def read_note(
         self, entity: tuple[str, str], relative_path: str
     ) -> str | None:
-        raise RuntimeError(
-            "item reads belong to later slices (#23-#25); "
-            "the sample Provider does not serve them"
-        )
+        behavior = self._item_behavior
+        if behavior == "absent":
+            return None
+        if behavior == "fail":
+            raise RuntimeError("sample note body read failed on purpose")
+        if behavior == "slow":
+            await asyncio.sleep(3600)
+            return None  # unreachable: the dashboard's timeout cancels the wait
+        if behavior == "contract":
+            # A body the contract cannot express (neither str nor None), so
+            # the dashboard reports a contract error.
+            return 42  # type: ignore[return-value]
+        found = self._find_entity(entity)
+        if found is None:
+            return None
+        if relative_path == _NOTE_INDEX_PATH:
+            return _note_body(found, relative_path)
+        if relative_path == _NOTE_EMPTY_PATH:
+            return ""
+        return None
 
     def open_file(
         self, entity: tuple[str, str], relative_path: str
-    ) -> None:
-        raise RuntimeError(
-            "item reads belong to later slices (#23-#25); "
-            "the sample Provider does not serve them"
-        )
+    ) -> _SampleFileContext:
+        behavior = self._item_behavior
+        if behavior == "absent":
+            context = _SampleFileContext(None)
+        elif behavior == "fail":
+            context = _SampleFileContext(None, enter_raises=True)
+        elif behavior == "slow":
+            context = _SampleFileContext(None, enter_delay=3600)
+        elif behavior == "contract":
+            # A download the contract cannot express (an empty filename),
+            # so the dashboard fails the open after terminating the context.
+            context = _SampleFileContext(
+                FileDownload(filename="", chunks=_chunk_stream())
+            )
+        elif behavior == "abort":
+            # A valid open whose stream fails after its first block, so the
+            # dashboard aborts a transfer that already started.
+            context = _SampleFileContext(
+                FileDownload(
+                    filename="broken-stream.bin",
+                    chunks=_chunk_stream(
+                        _CHECKLIST_BYTES[:8],
+                        fail_after=0,
+                        fail_error=OSError("sample stream aborted"),
+                    ),
+                )
+            )
+        else:
+            context = _SampleFileContext(self._serve_download(relative_path))
+        self.opened_files.append(context)
+        return context
+
+    def _serve_download(self, relative_path: str) -> FileDownload | None:
+        """The deterministic download of one documented path, or ``None``
+        (absence) for any other path."""
+        if relative_path == _FILE_PATH:
+            # The filename is independent of the item's relative path, as
+            # the contract requires.
+            return FileDownload(
+                filename="sample-checklist.pdf",
+                chunks=_chunk_stream(_CHECKLIST_BYTES),
+                mime_type="application/pdf",
+                size_bytes=len(_CHECKLIST_BYTES),
+            )
+        if relative_path == _PLAIN_FILE_PATH:
+            return FileDownload(
+                filename="plain-data.bin",
+                chunks=_chunk_stream(_PLAIN_BYTES),
+            )
+        if relative_path == _DOSSIER_FILE_PATH:
+            # A non-ASCII filename, so the dashboard must encode the
+            # attachment disposition safely.
+            return FileDownload(
+                filename="dossier-café.bin",
+                chunks=_chunk_stream(_DOSSIER_BYTES),
+            )
+        return None
+
+    def _find_entity(self, entity: tuple[str, str]) -> str | None:
+        """The variant's original display spelling for one entity key, or
+        ``None`` when this variant does not know the entity."""
+        category, name = entity
+        normalized = normalize_entity_name(name)
+        entities, _ = _VARIANT_DATA[self._variant]
+        for entry_category, entry_name in entities:
+            if (
+                entry_category == category
+                and normalize_entity_name(entry_name) == normalized
+            ):
+                return entry_name
+        return None
 
     async def aclose(self) -> None:
         self.closed = True

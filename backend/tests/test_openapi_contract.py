@@ -4,11 +4,14 @@ The OpenAPI document is the oracle for the REST contract. These tests
 validate the bytes the backend actually returns against the document's
 schemas — resolving ``$ref``s against the document root — and pin that every
 status the backend produces is documented for its operation. The 200 bodies
-of note reads and file downloads arrive with the Provider runtime (#23–#25).
+of contents reads, note reads, and file downloads are validated with the
+sample Provider configured (#23); the folder-backed Providers that serve
+item reads for real arrive with #24–#25.
 """
 
 from __future__ import annotations
 
+import json
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, get_args
@@ -190,6 +193,55 @@ def test_contents_stream_lines_validate_and_end_absent() -> None:
     assert lines[0]["type"] == "start"
     assert lines[0]["providers"] == []
     assert lines[-1] == {"type": "end", "status": "absent"}
+
+
+def test_contents_and_item_read_bodies_validate_with_a_provider_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the sample Provider configured, every contents line matches the
+    operation's documented item schema, the note body is the documented
+    ``NoteBody``, and the file download carries the documented attachment
+    headers."""
+    monkeypatch.setenv(
+        "PARA_PROVIDERS",
+        json.dumps(
+            [
+                {
+                    "id": "alpha",
+                    "displayName": "Alpha",
+                    "plugin": "sample",
+                    "settings": {"variant": "alpha"},
+                }
+            ]
+        ),
+    )
+    contents_schema = _pointer(
+        "#/paths/~1{category}~1{entityRef}/get/responses/200/content/"
+        "application~1x-ndjson/itemSchema"
+    )
+    with TestClient(create_app()) as client:
+        contents = client.get("/api/v1/projects/travel")
+        assert contents.status_code == 200
+        assert contents.headers["cache-control"] == "no-store"
+        lines = ndjson_lines(contents.text)
+        for line in lines:
+            _validate(line, contents_schema)
+        assert lines[-1] == {"type": "end", "status": "success"}
+
+        note = client.get("/api/v1/projects/travel/notes/alpha/Notes/Index.md")
+        assert note.status_code == 200
+        assert note.headers["cache-control"] == "no-store"
+        _validate(note.json(), _pointer("#/components/schemas/NoteBody"))
+
+        download = client.get(
+            "/api/v1/projects/travel/files/alpha/Files/Checklist.pdf"
+        )
+        assert download.status_code == 200
+        assert download.headers["cache-control"] == "no-store"
+        disposition = download.headers["content-disposition"]
+        assert disposition.startswith("attachment; filename=")
+        # The documented size is the exact byte count of the transfer.
+        assert download.headers["content-length"] == str(len(download.content))
 
 
 def test_produced_statuses_are_documented_for_each_operation() -> None:
