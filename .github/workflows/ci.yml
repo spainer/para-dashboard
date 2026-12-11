@@ -1,0 +1,84 @@
+name: CI
+
+# Push checks (issue #21, resolving #12): pytest, Vitest, and the Playwright
+# browser smoke suite run against every branch push and every v* tag push,
+# on the commit being pushed. The jobs use the documented start commands
+# (README: "Backend/Frontend: install and start") and need no production
+# credentials — the app runs with no Providers configured. A job fails the
+# run when its tests fail. Qualifying release tags (canonical
+# vMAJOR.MINOR.PATCH) run the same checks; release publication is a separate
+# workflow that validates the tag form itself.
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+
+# A newer push to the same branch supersedes an in-progress run; tag runs
+# are never cancelled.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+      # uv resolves the Python version pinned in backend/.python-version.
+      - name: Run pytest
+        working-directory: backend
+        run: uv run pytest
+
+  frontend:
+    name: Frontend (type-check + Vitest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          # The range Vite 8 and Nuxt UI 4 require (README: Prerequisites).
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Type-check
+        working-directory: frontend
+        run: npm run type-check
+      - name: Run Vitest
+        working-directory: frontend
+        run: npm run test
+
+  browser:
+    name: Browser smoke (Playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Install Chromium with system dependencies
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      # playwright.config.ts starts the documented services itself (Litestar
+      # on 8000, Vite on 5173) and fails the run when one does not become
+      # ready in time; the suite drives the real browser-to-5173 API route.
+      - name: Run the Playwright smoke suite
+        working-directory: frontend
+        run: npm run test:e2e

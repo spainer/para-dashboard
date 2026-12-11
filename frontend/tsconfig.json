@@ -16,8 +16,11 @@
   "include": [
     "src/**/*.ts",
     "src/**/*.vue",
+    "e2e/**/*.ts",
     "auto-imports.d.ts",
     "components.d.ts",
-    "vite.config.ts"
+    "vite.config.ts",
+    "vitest.config.ts",
+    "playwright.config.ts"
   ]
 }

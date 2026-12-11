@@ -19,6 +19,7 @@ streams a start line with no Providers and an end line with `success`.
 | `backend/`  | Litestar app, uv-managed, package `para_dashboard`     |
 | `frontend/` | Vue 3 + Nuxt UI + Vite app                             |
 | `docs/`     | REST contract (`openapi.yaml`), agent and domain docs  |
+| `.github/workflows/ci.yml` | Push checks: pytest, Vitest, Playwright |
 
 ## Prerequisites
 
@@ -181,6 +182,12 @@ Type-check without a server:
 npm run type-check
 ```
 
+Run the unit tests (Vitest):
+
+```bash
+npm run test
+```
+
 Build for production (also runs the type-check):
 
 ```bash
@@ -249,3 +256,39 @@ With both servers running, the bootstrap can be verified three ways:
      ```bash
      ss -ltn | grep -E ':(5173|8000)'   # no output
      ```
+
+## Continuous integration
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every branch
+push and every `v*` tag push, against the commit being pushed, and fails the
+run when any check fails. Three jobs run in parallel:
+
+| Job        | Checks                                                                      |
+| ---------- | --------------------------------------------------------------------------- |
+| `backend`  | `uv run pytest` in `backend/` — the HTTP-boundary API tests.                |
+| `frontend` | `npm ci`, `npm run type-check`, and `npm run test` (Vitest) in `frontend/`. |
+| `browser`  | `npm run test:e2e` — the Playwright Chromium smoke suite against the live stack. |
+
+The checks need no production credentials: the app runs with no Providers
+configured, and the jobs use only the repository's own tooling. The browser
+job starts the documented services itself — Litestar on 8000, Vite on 5173 —
+and fails the run if either does not become ready in time. Qualifying
+release tags (canonical `vMAJOR.MINOR.PATCH`) run the same checks; release
+publication is a separate workflow that validates the tag form itself.
+
+Run the same checks locally:
+
+```bash
+cd backend && uv run pytest          # backend tests
+
+cd ../frontend
+npm ci                               # once per checkout
+npm run type-check                   # vue-tsc
+npm run test                         # Vitest unit tests
+npx playwright install --with-deps chromium   # once per machine
+npm run test:e2e                     # browser smoke suite
+```
+
+Outside CI, `npm run test:e2e` reuses an already-running stack (for example
+`./dev.sh`); in CI it never reuses a server, so an occupied port fails the
+run instead of testing a stranger.
