@@ -49,10 +49,15 @@ test('the Vite proxy forwards the API stream unchanged on the same origin', asyn
 test('only exact /api paths reach the API; other paths stay with the SPA', async ({
   request,
 }) => {
-  // An unknown API path gets the backend's 404, not the SPA page.
+  // An unknown API path gets the documented problem 404, not the SPA page.
   const apiNotFound = await request.get('/api/nope')
   expect(apiNotFound.status()).toBe(404)
-  expect(apiNotFound.headers()['content-type']).toContain('application/json')
+  expect(apiNotFound.headers()['content-type']).toContain(
+    'application/problem+json',
+  )
+  expect(apiNotFound.headers()['cache-control']).toBe('no-store')
+  const problem = (await apiNotFound.json()) as Record<string, unknown>
+  expect(problem.code).toBe('route_not_found')
 
   // A same-prefix application path is served by the SPA.
   const spa = await request.get('/apiary')

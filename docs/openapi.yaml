@@ -12,7 +12,9 @@ info:
 
     Within `/api/v1`, clients may rely on documented routes, required fields,
     field types, enum values, and behavior. Clients must ignore unknown response
-    fields. Breaking changes require a new major URL.
+    fields. Breaking changes require a new major URL. A path under `/api/v1`
+    that matches no documented route returns a `route_not_found` 404 problem
+    response.
 
     The API supplies origin-relative links. Clients use them unchanged. An
     entity's identity is its category and `entityRef`, which encodes its
@@ -278,6 +280,15 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/Problem'
+    RouteNotFound:
+      description: No documented route matches the request path (`route_not_found`).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
     ProviderReadFailed:
       description: The Provider read failed (`provider_read_failed`) or violated the Provider contract (`provider_contract_error`).
       headers:
@@ -465,7 +476,7 @@ components:
           description: Same as the HTTP response status.
         code:
           type: string
-          enum: [invalid_request, provider_not_found, note_not_found, file_not_found, provider_read_failed, provider_contract_error, provider_unavailable, provider_timeout, internal_error]
+          enum: [invalid_request, provider_not_found, note_not_found, file_not_found, route_not_found, provider_read_failed, provider_contract_error, provider_unavailable, provider_timeout, internal_error]
         detail: {$ref: '#/components/schemas/ErrorMessage'}
     ApiLink:
       type: string

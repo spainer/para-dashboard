@@ -7,9 +7,12 @@ API; the frontend is a [Vue 3](https://vuejs.org) app built with
 [`GLOSSARY.md`](GLOSSARY.md) for the domain vocabulary and
 [`docs/openapi.yaml`](docs/openapi.yaml) for the v1 REST contract.
 
-The current milestone bootstraps both projects and one smoke-read endpoint. No
-Provider runtime is configured yet, so `GET /api/v1/entities` legitimately
-streams a start line with no Providers and an end line with `success`.
+The current milestone bootstraps both projects and implements the four
+documented `/api/v1` routes in their zero-Provider slice. No Provider runtime
+is configured yet, so `GET /api/v1/entities` legitimately streams a start line
+with no Providers and an end line with `success`, contents reads end `absent`,
+item reads report the owning Provider as unknown, and undocumented `/api/v1`
+paths return the documented `route_not_found` problem 404.
 
 ## Repository layout
 
@@ -241,10 +244,11 @@ With both servers running, the bootstrap can be verified three ways:
      `uv run uvicorn ...`), `./dev.sh` fails immediately naming the
      occupied port and starts nothing; the existing listener is untouched.
    - Exact API paths reach the backend unchanged, and unknown API paths get
-     the backend's 404 rather than the SPA:
+     the backend's documented problem 404 (`route_not_found`) rather than
+     the SPA:
 
      ```bash
-     curl -i http://localhost:5173/api/nope   # 404, application/json
+     curl -i http://localhost:5173/api/nope   # 404, application/problem+json
      curl -i http://localhost:5173/apiary     # 200, the SPA's HTML
      ```
 

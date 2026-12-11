@@ -21,5 +21,7 @@ testpaths = ["tests"]
 [dependency-groups]
 dev = [
     "httpx>=0.29.0",
+    "jsonschema>=4.23",
     "pytest>=9.2.0",
+    "pyyaml>=6.0",
 ]
