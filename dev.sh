@@ -17,12 +17,14 @@
 # - Ctrl-C, SIGTERM, SIGHUP, and OpenChamber's Stop clean up both process
 #   trees and release both ports, then exit zero.
 # - Both services run in this script's process group, so a signal to the
-#   group (Ctrl-C, or OpenChamber's SIGINT/SIGTERM/SIGKILL cascade on Stop)
-#   reaches them directly even if this script's own handler is slow.
+#   group reaches them directly even if this script's own handler is slow:
+#   Ctrl-C sends SIGINT to the foreground process group, and OpenChamber's
+#   Stop does the same, escalating to SIGKILL on the group if needed.
 # - Every service process is a direct child or descendant of this script
 #   and is signalled as a whole tree, so nothing is ever orphaned (the
 #   failure mode that leaked a live Vite in earlier launchers; see
-#   docs/research/mileage-development-and-release.md on the research ref).
+#   docs/research/mileage-development-and-release.md on the
+#   research/mileage-development-and-release branch).
 # - Vite runs as a direct child so this script reaps it promptly when it
 #   dies: an unreaped zombie PID would otherwise make Vite's command lock
 #   report a "running" dev server forever on systems whose PID 1 does not
@@ -127,6 +129,16 @@ fail_exit() {
   exit 1
 }
 
+# One supervision check. A service counts as down when its wrapper process
+# is gone *or* its port stops accepting connections — the port check also
+# catches a service that died while its wrapper (uv, npm) somehow lingered.
+supervise() {
+  local name="$1" pid="$2" port="$3" other="$4"
+  if ! alive "$pid" || ! port_busy "$port"; then
+    fail_exit "$name (port $port) exited unexpectedly; stopping the $other too"
+  fi
+}
+
 # Wait until the port accepts connections, failing fast if the service dies
 # on the way up (bad config, missing tool, occupied port race, ...).
 wait_until_listening() {
@@ -153,6 +165,15 @@ main() {
     fail "node is not on PATH; install Node.js as described in README.md"
     exit 1
   }
+  # The backend installs itself on the first `uv run`; the frontend
+  # dependencies need one explicit `npm ci` (README: "Frontend: install
+  # and start"). Fail with that instruction instead of letting vite die
+  # with a module-not-found error on a fresh clone.
+  if [ ! -f "$ROOT_DIR/frontend/node_modules/vite/bin/vite.js" ]; then
+    fail "frontend dependencies are not installed."
+    fail "Run 'npm ci' in frontend/ once (see README.md), then run ./dev.sh again."
+    exit 1
+  fi
 
   local port
   for port in "$FRONTEND_PORT" "$BACKEND_PORT"; do
@@ -190,18 +211,11 @@ main() {
   log ""
 
   # Supervise: whichever service stops first takes the other down with it.
-  # A service counts as down when its wrapper process is gone *or* its port
-  # stops accepting connections — the port check also catches a service that
-  # died while its wrapper (uv, npm) somehow lingered.
   while true; do
-    if ! alive "$BACKEND_PID" || ! port_busy "$BACKEND_PORT"; then
-      fail_exit "backend (port $BACKEND_PORT) exited unexpectedly; stopping the frontend too"
-    fi
-    if ! alive "$FRONTEND_PID" || ! port_busy "$FRONTEND_PORT"; then
-      fail_exit "frontend (port $FRONTEND_PORT) exited unexpectedly; stopping the backend too"
-    fi
+    supervise backend "$BACKEND_PID" "$BACKEND_PORT" frontend
+    supervise frontend "$FRONTEND_PID" "$FRONTEND_PORT" backend
     sleep "$POLL_SECONDS"
   done
 }
 
-main "$@"
+main

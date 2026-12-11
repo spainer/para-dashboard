@@ -35,6 +35,10 @@ One launcher starts both development services together:
 ./dev.sh
 ```
 
+On a fresh clone the backend installs itself on the first `uv run`, but the
+frontend dependencies need one explicit install first: `npm ci` in
+`frontend/` (the launcher tells you if they are missing).
+
 It runs the Litestar backend on `127.0.0.1:8000` and the Vite frontend on
 `localhost:5173`, and supervises them as one unit:
 
@@ -58,7 +62,10 @@ The repository ships a project action in [`.openchamber/project.json`](.opencham
 that runs `./dev.sh` and opens `http://localhost:5173` in the OpenChamber
 preview panel — the frontend address explicitly, so the API port is never
 opened by accident. The first run asks you to trust the repository's
-action once. Nothing else to configure: the preview loads the Vite dev
+action once. The action is offered on macOS and Linux (`platforms` in
+`project.json`), where the bash launcher runs natively; on Windows, run
+`./dev.sh` from a terminal under WSL or Git Bash. Nothing else to
+configure: the preview loads the Vite dev
 server, and the Vite proxy makes `/api/*` same-origin.
 
 ### Fallback mode: one development domain
@@ -192,7 +199,7 @@ domain is allowed through `PARA_DEV_ALLOWED_HOSTS`.
 
 ## Smoke verifications
 
-With both servers running, the bootstrap can be verified two ways:
+With both servers running, the bootstrap can be verified three ways:
 
 1. **Independent backend read** — no frontend involved:
 
@@ -220,3 +227,25 @@ With both servers running, the bootstrap can be verified two ways:
    ```
 
    Expect the same NDJSON body, proving the proxy forwards `/api/*` unchanged.
+
+3. **Launcher contract** — the supervision behavior around `./dev.sh`:
+
+   - With something already listening on 8000 (for example a manual
+     `uv run uvicorn ...`), `./dev.sh` fails immediately naming the
+     occupied port and starts nothing; the existing listener is untouched.
+   - Exact API paths reach the backend unchanged, and unknown API paths get
+     the backend's 404 rather than the SPA:
+
+     ```bash
+     curl -i http://localhost:5173/api/nope   # 404, application/json
+     curl -i http://localhost:5173/apiary     # 200, the SPA's HTML
+     ```
+
+   - Editing a frontend file while the browser is open updates the page
+     without a reload (Vite hot reload over the same-origin WebSocket).
+   - Ctrl-C (or OpenChamber's Stop) exits the launcher with status 0 and
+     releases both ports:
+
+     ```bash
+     ss -ltn | grep -E ':(5173|8000)'   # no output
+     ```
