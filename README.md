@@ -15,6 +15,7 @@ streams a start line with no Providers and an end line with `success`.
 
 | Path        | Contents                                              |
 | ----------- | ----------------------------------------------------- |
+| `dev.sh`    | One-command dev launcher: both services, one action   |
 | `backend/`  | Litestar app, uv-managed, package `para_dashboard`     |
 | `frontend/` | Vue 3 + Nuxt UI + Vite app                             |
 | `docs/`     | REST contract (`openapi.yaml`), agent and domain docs  |
@@ -26,9 +27,118 @@ streams a start line with no Providers and an end line with `success`.
 - Node.js `^20.19.0 || >=22.12.0` and npm — the range Vite 8 and Nuxt UI 4
   require.
 
+## Starting the dashboard
+
+One launcher starts both development services together:
+
+```bash
+./dev.sh
+```
+
+It runs the Litestar backend on `127.0.0.1:8000` and the Vite frontend on
+`localhost:5173`, and supervises them as one unit:
+
+- If either port is already in use, it fails before starting anything — it
+  never switches ports and never stops the existing listener.
+- If either service fails to start or exits unexpectedly, it reports which
+  one, brings down the other service's whole process tree, and exits
+  nonzero.
+- Ctrl-C, SIGTERM, and OpenChamber's Stop clean up both process trees and
+  release both ports.
+
+The frontend calls the API with relative paths (`/api/v1/...`), and Vite
+forwards the exact `/api` and `/api/*` paths to the backend without
+rewriting path or query, so app and API are same-origin in the browser
+(see [Dev wiring](#dev-wiring)). Only the frontend port needs to be
+exposed; the backend stays on the workspace loopback.
+
+### OpenChamber preview mode (default)
+
+The repository ships a project action in [`.openchamber/project.json`](.openchamber/project.json)
+that runs `./dev.sh` and opens `http://localhost:5173` in the OpenChamber
+preview panel — the frontend address explicitly, so the API port is never
+opened by accident. The first run asks you to trust the repository's
+action once. Nothing else to configure: the preview loads the Vite dev
+server, and the Vite proxy makes `/api/*` same-origin.
+
+### Fallback mode: one development domain
+
+If you would rather not use the OpenChamber preview — for example to open
+the dashboard in a regular browser at a stable development domain — run
+your own reverse proxy in front of both services. The proxy must be able
+to reach `127.0.0.1:8000` and `localhost:5173` on the workspace. Vite
+listens on the `localhost` loopback, which some systems resolve to the
+IPv6 address (`[::1]`); if your proxy pins one address family and
+connections are refused, point it at the loopback address Vite actually
+bound (for example, check with `ss -ltn | grep 5173`).
+
+| Request                                              | Forward to               |
+| ---------------------------------------------------- | ------------------------ |
+| Exact `/api` and `/api/*`                            | `http://127.0.0.1:8000`  |
+| Everything else, including the Vite HMR WebSocket    | `http://localhost:5173`  |
+
+Rules that matter:
+
+- Match the API on the exact `/api` prefix. Prefixes like `/apiary` are
+  application routes, not API routes, and must stay with the SPA.
+- Forward path and query unchanged.
+- Forward WebSocket upgrades — Vite hot reload connects over a WebSocket
+  on the same origin.
+- Vite rejects `Host` headers it does not allow. Before `./dev.sh`, set
+  the proxy's domain(s) in `PARA_DEV_ALLOWED_HOSTS` (comma-separated).
+  Never set `allowedHosts: true` in `vite.config.ts`.
+
+Caddy (`Caddyfile`):
+
+```caddyfile
+dashboard.dev {
+    handle /api /api/* {
+        reverse_proxy 127.0.0.1:8000
+    }
+    handle {
+        reverse_proxy localhost:5173
+    }
+}
+```
+
+nginx:
+
+```nginx
+server {
+    listen 80;
+    server_name dashboard.dev;
+
+    # Exact /api and /api/* to Litestar, path and query unchanged.
+    # The /api/ prefix does not match /apiary, which stays with the SPA.
+    location = /api {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_buffering off;  # NDJSON responses stream line by line
+    }
+    location ^~ /api/ {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_buffering off;
+    }
+
+    # Everything else to Vite, WebSocket upgrades included.
+    location / {
+        proxy_pass http://localhost:5173;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+```
+
+Then start the launcher with the domain allowed:
+
+```bash
+PARA_DEV_ALLOWED_HOSTS=dashboard.dev ./dev.sh
+```
+
 ## Backend: install and start
 
-From `backend/`:
+Normally `./dev.sh` starts the backend; these steps are for running or
+debugging the service on its own. From `backend/`:
 
 ```bash
 uv sync                          # install dependencies from uv.lock
@@ -47,7 +157,8 @@ uv run pytest
 
 ## Frontend: install and start
 
-From `frontend/`:
+Normally `./dev.sh` starts the frontend; these steps are for running or
+debugging the service on its own. From `frontend/`:
 
 ```bash
 npm ci                           # install dependencies from package-lock.json
@@ -74,7 +185,10 @@ npm run build
 The dev server proxies the exact path `/api` and any `/api/*` prefix to
 `http://127.0.0.1:8000` without rewriting the path or query, so pages can use
 relative, same-origin API calls. Other paths (for example `/apiary`) are not
-proxied and are served by the SPA.
+proxied and are served by the SPA. In
+[fallback mode](#fallback-mode-one-development-domain) an external reverse
+proxy reproduces the same routing, and the Host header of the development
+domain is allowed through `PARA_DEV_ALLOWED_HOSTS`.
 
 ## Smoke verifications
 

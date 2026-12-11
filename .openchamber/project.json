@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "projectActions": [
+    {
+      "id": "dev",
+      "name": "Dev server",
+      "command": "./dev.sh",
+      "icon": "server",
+      "autoOpenUrl": true,
+      "openUrl": "http://localhost:5173",
+      "platforms": ["macos", "linux"]
+    }
+  ]
+}
