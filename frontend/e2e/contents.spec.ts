@@ -49,7 +49,7 @@ test('opens an entity, reads fresh contents, and restores the selection on reloa
     'href',
     '/api/v1/projects/travel/files/beta/Files/Checklist.pdf',
   )
-  await expect(page.getByText('53 bytes')).toHaveCount(2)
+  await expect(page.getByText('687 bytes')).toHaveCount(2)
 
   // The download link is a real route, verified over HTTP through the
   // same-origin proxy: it serves the file as an attachment, not a body
@@ -63,7 +63,10 @@ test('opens an entity, reads fresh contents, and restores the selection on reloa
     // The download's filename is independent of the item's relative path.
     'attachment; filename="sample-checklist.pdf"',
   )
-  expect(await download.body()).toHaveLength(53)
+  const body = await download.body()
+  expect(body).toHaveLength(687)
+  // A genuinely valid PDF, not placeholder text: it opens in any viewer.
+  expect(body.subarray(0, 5).toString()).toBe('%PDF-')
 
   // Notes are metadata only: title, path, and contributing Provider.
   await expect(page.getByText('Notes (4)')).toBeVisible()

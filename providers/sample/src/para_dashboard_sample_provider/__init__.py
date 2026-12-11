@@ -28,10 +28,10 @@ in development and tests:
 Item reads are served deterministically (issue #23). Every entity a variant
 knows reports fixed contents — one file, two notes, one task list — and the
 documented item paths open or read from it: ``Files/Checklist.pdf`` (a full
-download), ``Files/Plain.bin`` and ``Files/Dossier.bin`` (downloads the
-contents do not list — the contract requires listed files to be downloadable,
-not the reverse), ``Notes/Index.md`` (a body) and ``Notes/Empty.md`` (the
-valid empty body). Five further variants pin the item-read failure modes
+download of a minimal but genuinely valid PDF), ``Files/Plain.bin`` and
+``Files/Dossier.bin`` (downloads the contents do not list — the contract
+requires listed files to be downloadable, not the reverse),
+``Notes/Index.md`` (a body) and ``Notes/Empty.md`` (the valid empty body). Five further variants pin the item-read failure modes
 through HTTP: ``item-absent`` (every read confirms absence), ``item-fail``
 (every read fails), ``item-slow`` (every read waits past the deployment
 timeout), ``item-contract`` (results the dashboard cannot use), and
@@ -218,7 +218,48 @@ _ITEM_BEHAVIOR: dict[str, str] = {
 # Deterministic item data.
 # --------------------------------------------------------------------------
 
-_CHECKLIST_BYTES = b"Sample checklist bytes served by the PARA dashboard.\n"
+def _minimal_pdf() -> bytes:
+    """A tiny but genuinely valid single-page PDF, built deterministically.
+
+    The sample Provider has no real documents, but the file it lists is a
+    PDF, so the download opens in any viewer: a catalog, a pages tree, one
+    page, a content stream drawing two lines of text, and a base-14
+    Helvetica font. The xref offsets are computed from the assembled bytes
+    — never hard-coded — so the builder stays correct if the text changes.
+    """
+    stream = (
+        b"BT /F1 18 Tf 72 720 Td (Sample Checklist) Tj ET\n"
+        b"BT /F1 11 Tf 72 696 Td "
+        b"(Sample data served by the PARA dashboard - not a real document.) Tj ET"
+    )
+    objects = (
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n"
+        + stream
+        + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    )
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += str(number).encode("ascii") + b" 0 obj\n" + body + b"\nendobj\n"
+    xref_at = len(out)
+    size = len(objects) + 1
+    out += b"xref\n0 " + str(size).encode("ascii") + b"\n0000000000 65535 f \n"
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode("ascii")
+    out += (
+        b"trailer\n<< /Root 1 0 R /Size " + str(size).encode("ascii")
+        + b" >>\nstartxref\n" + str(xref_at).encode("ascii") + b"\n%%EOF\n"
+    )
+    return bytes(out)
+
+
+_CHECKLIST_BYTES = _minimal_pdf()
 _PLAIN_BYTES = b"plain sample bytes\n"
 _DOSSIER_BYTES = b"dossier bytes\n"
 

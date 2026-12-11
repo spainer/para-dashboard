@@ -269,7 +269,7 @@ const TRAVEL_FILE = {
   createdAt: '2024-01-15T09:30:00+00:00',
   lastModifiedAt: '2024-02-20T16:45:00+00:00',
   downloadUrl: '/api/v1/projects/travel/files/alpha/Files/Checklist.pdf',
-  sizeBytes: 53,
+  sizeBytes: 687,
   mimeType: 'application/pdf',
 }
 

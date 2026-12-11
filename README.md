@@ -310,7 +310,7 @@ the dashboard can be verified three ways:
 
    ```text
    {"type":"start","providers":[...]}
-   {"type":"provider","providerId":"alpha","status":"success","files":[{"title":"Travel Checklist","relativePath":"Files/Checklist.pdf","sizeBytes":53,"mimeType":"application/pdf","downloadUrl":"/api/v1/projects/travel/files/alpha/Files/Checklist.pdf"}],"notes":[...],"taskLists":[...],"errors":[]}
+   {"type":"provider","providerId":"alpha","status":"success","files":[{"title":"Travel Checklist","relativePath":"Files/Checklist.pdf","sizeBytes":687,"mimeType":"application/pdf","downloadUrl":"/api/v1/projects/travel/files/alpha/Files/Checklist.pdf"}],"notes":[...],"taskLists":[...],"errors":[]}
    {"type":"provider","providerId":"beta","status":"success","files":[...],"notes":[...],"taskLists":[...],"errors":[]}
    {"type":"end","status":"success"}
    ```
@@ -329,7 +329,8 @@ the dashboard can be verified three ways:
    Expect `200`, `content-type: application/pdf`,
    `content-disposition: attachment; filename="sample-checklist.pdf"` (the
    download's filename is independent of the item's relative path),
-   `content-length: 53`, and the 53 sample bytes as the body.
+   `content-length: 687`, and a minimal but genuinely openable single-page
+   PDF as the body (the sample's deterministic data — not placeholder text).
 
 2. **Relative same-origin read from the browse page** — open
    `http://localhost:5173/` in a browser. The page fetches

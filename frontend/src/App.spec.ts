@@ -152,7 +152,7 @@ const TRAVEL_CONTENTS = contentsText(
           title: 'Travel Checklist',
           relativePath: 'Files/Checklist.pdf',
           downloadUrl: '/api/v1/projects/travel/files/alpha/Files/Checklist.pdf',
-          sizeBytes: 53,
+          sizeBytes: 687,
           mimeType: 'application/pdf',
         },
       ],
@@ -492,7 +492,7 @@ describe('entity contents view', () => {
     expect(wrapper.get('a').attributes('href')).toBe(
       '/api/v1/projects/travel/files/alpha/Files/Checklist.pdf',
     )
-    expect(wrapper.text()).toContain('53 bytes')
+    expect(wrapper.text()).toContain('687 bytes')
     expect(wrapper.text()).toContain('Notes (1)')
     expect(wrapper.text()).toContain('Notes/Index.md')
     expect(wrapper.text()).toContain('Tasks (1)')

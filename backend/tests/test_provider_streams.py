@@ -607,7 +607,7 @@ def test_contents_route_streams_each_providers_contribution(
             "sourceUrl": "sample://files/checklist",
             "createdAt": "2024-01-15T09:30:00+00:00",
             "lastModifiedAt": "2024-02-20T16:45:00+00:00",
-            "sizeBytes": 53,
+            "sizeBytes": 687,
             "mimeType": "application/pdf",
             "downloadUrl": "/api/v1/projects/travel/files/alpha/Files/Checklist.pdf",
         }
@@ -890,8 +890,12 @@ def test_download_streams_the_file_as_an_attachment(
         response.headers["content-disposition"]
         == 'attachment; filename="sample-checklist.pdf"'
     )
-    assert response.headers["content-length"] == "53"
-    assert response.content == b"Sample checklist bytes served by the PARA dashboard.\n"
+    body = response.content
+    assert response.headers["content-length"] == str(len(body))
+    # The sample file is a minimal but genuinely valid PDF — it opens in
+    # any viewer — not placeholder text.
+    assert body.startswith(b"%PDF-1.")
+    assert body.endswith(b"%%EOF\n")
 
 
 def test_download_without_a_known_size_omits_content_length(
