@@ -1,11 +1,14 @@
 /**
- * Parser for the ``GET /api/v1/entities`` NDJSON stream.
+ * Parsers for the NDJSON streams of ``GET /api/v1/entities`` and
+ * ``GET /api/v1/{category}/{entityRef}``.
  *
  * The oracle is ``docs/openapi.yaml``: a start line listing the selected
  * Providers, one result line per Provider in completion order, and an end
  * line. This module is the frontend's boundary with that contract: it turns
  * the documented stream text into typed lines and rejects anything the
  * contract does not document, with a message naming the offending line.
+ * The contents stream additionally distinguishes ``success``, ``partial``,
+ * ``failed``, and confirmed ``absent`` on result and end lines.
  *
  * Issue #27 owns progressive rendering; this slice parses the whole stream
  * once the response text is complete.
@@ -68,7 +71,7 @@ export class StreamParseError extends Error {
   }
 }
 
-const CATEGORIES = ['projects', 'areas', 'resources', 'archives'] as const
+export const CATEGORIES = ['projects', 'areas', 'resources', 'archives'] as const
 const RESULT_STATUSES = ['success', 'partial', 'failed'] as const
 const END_STATUSES = ['success', 'partial', 'failed'] as const
 const ERROR_CODES = [
@@ -258,11 +261,7 @@ export function parseEntityStream(text: string): EntityStream {
       if (providers !== undefined) {
         fail(line, 'repeats the start line')
       }
-      providers = asArray(
-        requireField(object, 'providers', line),
-        'providers',
-        line,
-      ).map((provider) => parseProviderSummary(provider, line))
+      providers = parseStreamStart(object, line)
     } else if (type === 'provider') {
       results.push(parseResult(object, line))
     } else if (type === 'end') {
@@ -292,6 +291,329 @@ export function parseEntityStream(text: string): EntityStream {
     // buffers the whole response before parsing (progressive rendering is
     // #27), so an interrupted stream fails the whole read here; retaining
     // partial results lands with #27.
+    throw new StreamParseError('stream ended without an end line')
+  }
+  return { providers, results, end }
+}
+
+// --------------------------------------------------------------------------
+// Entity contents stream (GET /api/v1/{category}/{entityRef}).
+// --------------------------------------------------------------------------
+
+/** Result and end status of the contents stream (``absent`` confirms absence). */
+export type ContentsStatus = 'success' | 'partial' | 'failed' | 'absent'
+
+/** The content kinds a scoped contents error can name. */
+export type ContentsSection = 'files' | 'notes' | 'tasks'
+
+/** The fields every contents item shares (the contract's ``Item``). */
+export interface ContentsItem {
+  title: string
+  relativePath: string
+  sourceUrl?: string
+  createdAt?: string
+  lastModifiedAt?: string
+}
+
+/** One contents file; ``downloadUrl`` opens the owning Provider's download. */
+export interface ContentsFile extends ContentsItem {
+  downloadUrl: string
+  sizeBytes?: number
+  mimeType?: string
+}
+
+/** One contents note; ``bodyUrl`` reads the owning Provider's Markdown. */
+export interface ContentsNote extends ContentsItem {
+  bodyUrl: string
+}
+
+/** One task; ``children`` holds its direct subtasks, in Provider order. */
+export interface ContentsTask extends ContentsItem {
+  status: 'open' | 'completed'
+  dueDate?: string
+  children: ContentsTask[]
+}
+
+/** One task list, in Provider order. */
+export interface ContentsTaskList {
+  name: string
+  tasks: ContentsTask[]
+}
+
+/** One contents error; ``section`` appears only when it is scoped. */
+export interface ContentsError {
+  code: ProviderErrorCode
+  message: string
+  section?: ContentsSection
+}
+
+/** One Provider's contents result line, in stream (completion) order. */
+export interface ContentsResult {
+  providerId: string
+  status: ContentsStatus
+  files: ContentsFile[]
+  notes: ContentsNote[]
+  taskLists: ContentsTaskList[]
+  errors: ContentsError[]
+}
+
+/** The fully parsed contents stream. */
+export interface ContentsStream {
+  providers: ProviderSummary[]
+  results: ContentsResult[]
+  end: { status: ContentsStatus }
+}
+
+const CONTENTS_STATUSES = ['success', 'partial', 'failed', 'absent'] as const
+const CONTENTS_SECTIONS = ['files', 'notes', 'tasks'] as const
+const TASK_STATUSES = ['open', 'completed'] as const
+
+function asOptionalString(
+  object: Record<string, unknown>,
+  name: string,
+  line: number,
+): string | undefined {
+  if (object[name] === undefined) {
+    return undefined
+  }
+  return asString(object[name], name, line)
+}
+
+/** ``title`` and ``name`` carry no minLength in the contract, so any string
+ * passes; the remaining fields keep the non-empty-string rule. */
+function asAnyString(value: unknown, field: string, line: number): string {
+  if (typeof value !== 'string') {
+    fail(line, `has ${field} that is not a string`)
+  }
+  return value
+}
+
+function asOptionalSize(value: unknown, line: number): number | undefined {
+  if (value === undefined) {
+    return undefined
+  }
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > Number.MAX_SAFE_INTEGER
+  ) {
+    fail(line, 'has sizeBytes that is not a non-negative integer')
+  }
+  return value
+}
+
+function parseStreamStart(
+  object: Record<string, unknown>,
+  line: number,
+): ProviderSummary[] {
+  return asArray(requireField(object, 'providers', line), 'providers', line).map(
+    (provider) => parseProviderSummary(provider, line),
+  )
+}
+
+function parseContentsItem(
+  object: Record<string, unknown>,
+  line: number,
+): ContentsItem {
+  const item: ContentsItem = {
+    title: asAnyString(requireField(object, 'title', line), 'title', line),
+    relativePath: asString(
+      requireField(object, 'relativePath', line),
+      'relativePath',
+      line,
+    ),
+  }
+  const sourceUrl = asOptionalString(object, 'sourceUrl', line)
+  if (sourceUrl !== undefined) {
+    item.sourceUrl = sourceUrl
+  }
+  const createdAt = asOptionalString(object, 'createdAt', line)
+  if (createdAt !== undefined) {
+    item.createdAt = createdAt
+  }
+  const lastModifiedAt = asOptionalString(object, 'lastModifiedAt', line)
+  if (lastModifiedAt !== undefined) {
+    item.lastModifiedAt = lastModifiedAt
+  }
+  return item
+}
+
+function parseContentsFile(value: unknown, line: number): ContentsFile {
+  const object = asObject(value, line)
+  const file: ContentsFile = {
+    ...parseContentsItem(object, line),
+    downloadUrl: asString(
+      requireField(object, 'downloadUrl', line),
+      'downloadUrl',
+      line,
+    ),
+  }
+  const sizeBytes = asOptionalSize(object.sizeBytes, line)
+  if (sizeBytes !== undefined) {
+    file.sizeBytes = sizeBytes
+  }
+  const mimeType = asOptionalString(object, 'mimeType', line)
+  if (mimeType !== undefined) {
+    file.mimeType = mimeType
+  }
+  return file
+}
+
+function parseContentsNote(value: unknown, line: number): ContentsNote {
+  const object = asObject(value, line)
+  return {
+    ...parseContentsItem(object, line),
+    bodyUrl: asString(requireField(object, 'bodyUrl', line), 'bodyUrl', line),
+  }
+}
+
+function parseContentsTask(value: unknown, line: number): ContentsTask {
+  const object = asObject(value, line)
+  const task: ContentsTask = {
+    ...parseContentsItem(object, line),
+    status: asEnum(
+      requireField(object, 'status', line),
+      TASK_STATUSES,
+      'status',
+      line,
+    ),
+    children: asArray(
+      requireField(object, 'children', line),
+      'children',
+      line,
+    ).map((child) => parseContentsTask(child, line)),
+  }
+  const dueDate = asOptionalString(object, 'dueDate', line)
+  if (dueDate !== undefined) {
+    task.dueDate = dueDate
+  }
+  return task
+}
+
+function parseContentsTaskList(
+  value: unknown,
+  line: number,
+): ContentsTaskList {
+  const object = asObject(value, line)
+  return {
+    name: asAnyString(requireField(object, 'name', line), 'name', line),
+    tasks: asArray(requireField(object, 'tasks', line), 'tasks', line).map(
+      (task) => parseContentsTask(task, line),
+    ),
+  }
+}
+
+function parseContentsError(
+  value: unknown,
+  line: number,
+): ContentsError {
+  const object = asObject(value, line)
+  const error: ContentsError = {
+    code: asEnum(
+      requireField(object, 'code', line),
+      ERROR_CODES,
+      'code',
+      line,
+    ),
+    message: asString(requireField(object, 'message', line), 'message', line),
+  }
+  if (object.section !== undefined) {
+    error.section = asEnum(object.section, CONTENTS_SECTIONS, 'section', line)
+  }
+  return error
+}
+
+function parseContentsResult(
+  value: unknown,
+  line: number,
+): ContentsResult {
+  const object = asObject(value, line)
+  return {
+    providerId: asString(
+      requireField(object, 'providerId', line),
+      'providerId',
+      line,
+    ),
+    status: asEnum(
+      requireField(object, 'status', line),
+      CONTENTS_STATUSES,
+      'status',
+      line,
+    ),
+    files: asArray(requireField(object, 'files', line), 'files', line).map(
+      (file) => parseContentsFile(file, line),
+    ),
+    notes: asArray(requireField(object, 'notes', line), 'notes', line).map(
+      (note) => parseContentsNote(note, line),
+    ),
+    taskLists: asArray(
+      requireField(object, 'taskLists', line),
+      'taskLists',
+      line,
+    ).map((taskList) => parseContentsTaskList(taskList, line)),
+    errors: asArray(requireField(object, 'errors', line), 'errors', line).map(
+      (error) => parseContentsError(error, line),
+    ),
+  }
+}
+
+/**
+ * Parse a full contents stream into typed lines. Blank lines are ignored;
+ * every other line must be one of the three documented types, and a stream
+ * must carry a start line and an end line. The contents end status may be
+ * ``absent`` — confirmed absence — which the list stream never carries.
+ */
+export function parseContentsStream(text: string): ContentsStream {
+  let providers: ProviderSummary[] | undefined
+  let end: { status: ContentsStatus } | undefined
+  const results: ContentsResult[] = []
+
+  const lines = text.split('\n')
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = index + 1
+    const trimmed = lines[index].trim()
+    if (trimmed === '') {
+      continue
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      fail(line, 'is not valid JSON')
+    }
+    const object = asObject(parsed, line)
+    const type = requireField(object, 'type', line)
+    if (type === 'start') {
+      if (providers !== undefined) {
+        fail(line, 'repeats the start line')
+      }
+      providers = parseStreamStart(object, line)
+    } else if (type === 'provider') {
+      results.push(parseContentsResult(object, line))
+    } else if (type === 'end') {
+      if (end !== undefined) {
+        fail(line, 'repeats the end line')
+      }
+      end = {
+        status: asEnum(
+          requireField(object, 'status', line),
+          CONTENTS_STATUSES,
+          'status',
+          line,
+        ),
+      }
+    } else {
+      fail(line, `has unknown line type ${JSON.stringify(type)}`)
+    }
+  }
+
+  if (providers === undefined) {
+    throw new StreamParseError('stream ended without a start line')
+  }
+  if (end === undefined) {
+    // As the list parser: an interrupted stream fails the whole read here;
+    // retaining partial results lands with #27.
     throw new StreamParseError('stream ended without an end line')
   }
   return { providers, results, end }

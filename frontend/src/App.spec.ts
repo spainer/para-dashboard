@@ -1,13 +1,19 @@
 /**
  * Behavior tests for the browse page (App.vue) at the component's observable
- * boundary: the rendered category tree. The network boundary (fetch) is
- * stubbed with the NDJSON stream text the REST contract documents — the same
- * shapes the backend streams for the sample Provider datasets — so stream
- * parsing, merging, and the rendered result are exercised for real.
+ * boundary: the rendered category tree and the entity-contents view that
+ * opens on selection. The network boundary (fetch) is stubbed with the
+ * NDJSON stream text the REST contract documents — the same shapes the
+ * backend streams for the sample Provider datasets — so stream parsing,
+ * merging, and the rendered result are exercised for real.
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import {
+  flushPromises,
+  mount,
+  type DOMWrapper,
+  type VueWrapper,
+} from '@vue/test-utils'
 import App from './App.vue'
 
 /** The sample alpha dataset as the backend streams it (canonical refs). */
@@ -97,6 +103,103 @@ function streamText(
   return lines.map((line) => JSON.stringify(line)).join('\n') + '\n'
 }
 
+interface ContentsResultFixture {
+  providerId: string
+  status?: string
+  files?: Record<string, unknown>[]
+  notes?: Record<string, unknown>[]
+  taskLists?: Record<string, unknown>[]
+  errors?: Record<string, unknown>[]
+}
+
+/** One documented contents stream: start, results, end. */
+function contentsText(
+  providers: Record<string, unknown>[],
+  results: ContentsResultFixture[],
+  endStatus: string,
+): string {
+  const lines = [
+    { type: 'start', providers },
+    ...results.map((result) => ({
+      type: 'provider',
+      providerId: result.providerId,
+      status: result.status ?? 'success',
+      files: result.files ?? [],
+      notes: result.notes ?? [],
+      taskLists: result.taskLists ?? [],
+      errors: result.errors ?? [],
+    })),
+    { type: 'end', status: endStatus },
+  ]
+  return lines.map((line) => JSON.stringify(line)).join('\n') + '\n'
+}
+
+/** The list stream the contents tests share: alpha alone, the sample tree. */
+const LIST_STREAM = streamText(
+  [ALPHA_SUMMARY],
+  [{ providerId: 'alpha', entities: ALPHA_ENTITIES }],
+  'success',
+)
+
+/** Travel's contents as the backend streams them for the sample dataset. */
+const TRAVEL_CONTENTS = contentsText(
+  [ALPHA_SUMMARY],
+  [
+    {
+      providerId: 'alpha',
+      files: [
+        {
+          title: 'Travel Checklist',
+          relativePath: 'Files/Checklist.pdf',
+          downloadUrl: '/api/v1/projects/travel/files/alpha/Files/Checklist.pdf',
+          sizeBytes: 53,
+          mimeType: 'application/pdf',
+        },
+      ],
+      notes: [
+        {
+          title: 'Travel Index',
+          relativePath: 'Notes/Index.md',
+          bodyUrl: '/api/v1/projects/travel/notes/alpha/Notes/Index.md',
+        },
+      ],
+      taskLists: [
+        {
+          name: 'Travel Tasks',
+          tasks: [
+            {
+              title: 'First step',
+              relativePath: 'Tasks/first-step.md',
+              status: 'open',
+              dueDate: '2024-03-01',
+              children: [],
+            },
+          ],
+        },
+      ],
+    },
+  ],
+  'success',
+)
+
+/** A second entity's contents, for the discard-stale-view test. */
+const HEALTH_CONTENTS = contentsText(
+  [ALPHA_SUMMARY],
+  [
+    {
+      providerId: 'alpha',
+      files: [
+        {
+          title: 'Health Plan',
+          relativePath: 'Files/Plan.pdf',
+          downloadUrl: '/api/v1/areas/health/files/alpha/Files/Plan.pdf',
+        },
+      ],
+    },
+  ],
+  'success',
+)
+
 function stubFetch(status: number, body: string): void {
   vi.stubGlobal(
     'fetch',
@@ -106,6 +209,49 @@ function stubFetch(status: number, body: string): void {
       text: async () => body,
     })),
   )
+}
+
+interface RouteStub {
+  status?: number
+  body: string
+}
+
+/**
+ * Stub fetch with a response per URL, because opening an entity reads a
+ * second route next to the list. An unrouted URL fails loudly instead of
+ * answering with the wrong stream. Returns the mock for call assertions.
+ */
+function stubRoutes(routes: Record<string, string | RouteStub>) {
+  const fetchMock = vi.fn(async (url: string) => {
+    const route = routes[url]
+    if (route === undefined) {
+      throw new Error(`unexpected fetch ${url}`)
+    }
+    const status = typeof route === 'string' ? 200 : (route.status ?? 200)
+    const body = typeof route === 'string' ? route : route.body
+    return { ok: status >= 200 && status < 300, status, text: async () => body }
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+interface StubResponse {
+  ok: boolean
+  status: number
+  text: () => Promise<string>
+}
+
+/** A fetch response whose body lands only when the test resolves it. */
+function deferredResponse() {
+  let resolve!: (response: StubResponse) => void
+  const response = new Promise<StubResponse>((resolvePromise) => {
+    resolve = resolvePromise
+  })
+  return {
+    response,
+    resolve: (body: string) =>
+      resolve({ ok: true, status: 200, text: async () => body }),
+  }
 }
 
 /** The rendered entity rows of one category, as display names. */
@@ -126,8 +272,37 @@ function dots(wrapper: VueWrapper, category: string, name: string): string[] {
     .map((dot) => dot.attributes('aria-label') ?? '')
 }
 
+/** The button of one entity row, by display name. */
+function entityButton(
+  wrapper: VueWrapper,
+  category: string,
+  name: string,
+): DOMWrapper<Element> {
+  const button = wrapper
+    .findAll(`#category-${category} li button`)
+    .find((candidate) => candidate.text().trim() === name)
+  expect(button, `entity ${name} in ${category}`).toBeDefined()
+  return button!
+}
+
+/** The contents view's back-to-tree button. */
+function closeButton(wrapper: VueWrapper): DOMWrapper<Element> {
+  const button = wrapper
+    .findAll('button')
+    .find((candidate) => candidate.text().includes('All categories'))
+  expect(button, 'contents close button').toBeDefined()
+  return button!
+}
+
 afterEach(() => {
   vi.unstubAllGlobals()
+  // jsdom keeps the URL across the tests of a file; a leftover selection
+  // hash would leak into the next test's restore logic.
+  window.history.replaceState(
+    null,
+    '',
+    window.location.pathname + window.location.search,
+  )
 })
 
 describe('entity browse page', () => {
@@ -295,5 +470,280 @@ describe('entity browse page', () => {
 
     expect(wrapper.text()).toContain('Could not load entities')
     expect(wrapper.text()).toContain('not valid JSON')
+  })
+})
+
+describe('entity contents view', () => {
+  it('opens an entity and renders its files, notes, and tasks', async () => {
+    const fetchMock = stubRoutes({
+      '/api/v1/entities': LIST_STREAM,
+      '/api/v1/projects/travel': TRAVEL_CONTENTS,
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await entityButton(wrapper, 'projects', 'Travel').trigger('click')
+    await flushPromises()
+
+    // The selection reads the documented contents route fresh.
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/projects/travel')
+    expect(wrapper.get('h2').text()).toBe('Travel')
+    expect(wrapper.text()).toContain('Files (1)')
+    expect(wrapper.get('a').attributes('href')).toBe(
+      '/api/v1/projects/travel/files/alpha/Files/Checklist.pdf',
+    )
+    expect(wrapper.text()).toContain('53 bytes')
+    expect(wrapper.text()).toContain('Notes (1)')
+    expect(wrapper.text()).toContain('Notes/Index.md')
+    expect(wrapper.text()).toContain('Tasks (1)')
+    expect(wrapper.text()).toContain('First step')
+    expect(wrapper.text()).toContain('due 2024-03-01')
+    // The tree is replaced while the view is open.
+    expect(wrapper.find('#category-projects').exists()).toBe(false)
+  })
+
+  it('shows a loading state until the contents read lands', async () => {
+    const travel = deferredResponse()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/v1/entities') {
+          return { ok: true, status: 200, text: async () => LIST_STREAM }
+        }
+        if (url !== '/api/v1/projects/travel') {
+          throw new Error(`unexpected fetch ${url}`)
+        }
+        return travel.response
+      }),
+    )
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await entityButton(wrapper, 'projects', 'Travel').trigger('click')
+    expect(wrapper.text()).toContain('Loading contents…')
+
+    travel.resolve(TRAVEL_CONTENTS)
+    await flushPromises()
+    expect(wrapper.text()).toContain('Files (1)')
+  })
+
+  it('shows confirmed absence distinctly from empty contents', async () => {
+    stubRoutes({
+      '/api/v1/entities': LIST_STREAM,
+      '/api/v1/projects/travel': contentsText(
+        [ALPHA_SUMMARY],
+        [{ providerId: 'alpha', status: 'absent' }],
+        'absent',
+      ),
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await entityButton(wrapper, 'projects', 'Travel').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('No Provider reports this entity.')
+    expect(wrapper.text()).not.toContain('no files, notes, or tasks')
+  })
+
+  it('shows explicit emptiness when Providers confirm presence but no contents', async () => {
+    stubRoutes({
+      '/api/v1/entities': LIST_STREAM,
+      '/api/v1/projects/travel': contentsText(
+        [ALPHA_SUMMARY],
+        [{ providerId: 'alpha' }],
+        'success',
+      ),
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await entityButton(wrapper, 'projects', 'Travel').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain(
+      'This entity has no files, notes, or tasks.',
+    )
+    expect(wrapper.text()).not.toContain('No Provider reports this entity.')
+  })
+
+  it('warns on a partial contents stream and names each failed Provider', async () => {
+    stubRoutes({
+      '/api/v1/entities': LIST_STREAM,
+      '/api/v1/projects/travel': contentsText(
+        [ALPHA_SUMMARY, { id: 'ghost', displayName: 'Ghost' }],
+        [
+          { providerId: 'alpha' },
+          {
+            providerId: 'ghost',
+            status: 'failed',
+            errors: [
+              {
+                code: 'provider_unavailable',
+                message: 'The Provider could not be loaded or initialized.',
+              },
+            ],
+          },
+        ],
+        'partial',
+      ),
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await entityButton(wrapper, 'projects', 'Travel').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('partial')
+    expect(wrapper.text()).toContain(
+      'ghost: The Provider could not be loaded or initialized.',
+    )
+  })
+
+  it('retries a failed contents read', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => LIST_STREAM,
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 502,
+        text: async () => '',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => TRAVEL_CONTENTS,
+      })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await entityButton(wrapper, 'projects', 'Travel').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Could not load contents')
+    expect(wrapper.text()).toContain('Request failed with HTTP 502.')
+
+    const retry = wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Retry')
+    expect(retry).toBeDefined()
+    await retry!.trigger('click')
+    await flushPromises()
+
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).toContain('Files (1)')
+  })
+
+  it('reads fresh on every open', async () => {
+    const fetchMock = stubRoutes({
+      '/api/v1/entities': LIST_STREAM,
+      '/api/v1/projects/travel': TRAVEL_CONTENTS,
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await entityButton(wrapper, 'projects', 'Travel').trigger('click')
+    await flushPromises()
+    await closeButton(wrapper).trigger('click')
+    await flushPromises()
+    await entityButton(wrapper, 'projects', 'Travel').trigger('click')
+    await flushPromises()
+
+    expect(
+      fetchMock.mock.calls.filter(
+        (call) => call[0] === '/api/v1/projects/travel',
+      ),
+    ).toHaveLength(2)
+  })
+
+  it('discards a stale contents view when the selection changes', async () => {
+    const travel = deferredResponse()
+    const health = deferredResponse()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/v1/entities') {
+          return { ok: true, status: 200, text: async () => LIST_STREAM }
+        }
+        if (url === '/api/v1/projects/travel') {
+          return travel.response
+        }
+        if (url === '/api/v1/areas/health') {
+          return health.response
+        }
+        throw new Error(`unexpected fetch ${url}`)
+      }),
+    )
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await entityButton(wrapper, 'projects', 'Travel').trigger('click')
+    await flushPromises()
+
+    // Close before the read lands, then open another entity.
+    await closeButton(wrapper).trigger('click')
+    await flushPromises()
+    await entityButton(wrapper, 'areas', 'Health').trigger('click')
+    await flushPromises()
+
+    health.resolve(HEALTH_CONTENTS)
+    await flushPromises()
+    expect(wrapper.text()).toContain('Health Plan')
+
+    // The stale Travel read lands late; the new view must not show it.
+    travel.resolve(TRAVEL_CONTENTS)
+    await flushPromises()
+    expect(wrapper.text()).toContain('Health Plan')
+    expect(wrapper.text()).not.toContain('Travel Checklist')
+  })
+
+  it('restores the open selection from the URL hash after a reload', async () => {
+    window.location.hash = '#/projects/travel'
+    stubRoutes({
+      '/api/v1/entities': LIST_STREAM,
+      '/api/v1/projects/travel': TRAVEL_CONTENTS,
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    expect(wrapper.get('h2').text()).toBe('Travel')
+    expect(wrapper.text()).toContain('Files (1)')
+  })
+
+  it('drops a hash the tree no longer enumerates', async () => {
+    window.location.hash = '#/projects/gone'
+    const fetchMock = stubRoutes({ '/api/v1/entities': LIST_STREAM })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    expect(window.location.hash).toBe('')
+    expect(rows(wrapper, 'projects')).toContain('Travel')
+    expect(
+      fetchMock.mock.calls.filter((call) => call[0] !== '/api/v1/entities'),
+    ).toHaveLength(0)
+  })
+
+  it('returns to the tree and clears the hash on close', async () => {
+    stubRoutes({
+      '/api/v1/entities': LIST_STREAM,
+      '/api/v1/projects/travel': TRAVEL_CONTENTS,
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await entityButton(wrapper, 'projects', 'Travel').trigger('click')
+    await flushPromises()
+    expect(window.location.hash).toBe('#/projects/travel')
+
+    await closeButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(window.location.hash).toBe('')
+    expect(rows(wrapper, 'projects')).toContain('Travel')
   })
 })

@@ -4,12 +4,14 @@ import UAlert from '@nuxt/ui/components/Alert.vue'
 import UApp from '@nuxt/ui/components/App.vue'
 import UButton from '@nuxt/ui/components/Button.vue'
 
+import EntityContents from './EntityContents.vue'
 import {
+  CATEGORIES,
   parseEntityStream,
   type Category,
   type EntityStream,
 } from './stream'
-import { mergeEntities, type CategoryBranch } from './merge'
+import { mergeEntities, type CategoryBranch, type MergedEntity } from './merge'
 
 type LoadState =
   | { phase: 'loading' }
@@ -17,6 +19,97 @@ type LoadState =
   | { phase: 'failed'; message: string }
 
 const state = ref<LoadState>({ phase: 'loading' })
+
+/** The entity whose contents view is open, if any (issue #23). */
+interface Selection {
+  category: Category
+  entityRef: string
+  name: string
+}
+
+const selection = ref<Selection | null>(null)
+
+/**
+ * The open selection lives in the URL hash (``#/projects/travel``) so a
+ * reload restores it. The frontend treats ``entityRef`` as the opaque
+ * reference the contract defines, so restoration looks the ref up in the
+ * merged tree; a selection the tree no longer enumerates drops its stale
+ * hash instead of leaving the URL pointing at nothing.
+ */
+function readHash(): { category: Category; entityRef: string } | null {
+  const hash = window.location.hash
+  if (!hash.startsWith('#/')) {
+    return null
+  }
+  const parts = hash.slice(2).split('/')
+  if (parts.length !== 2 || parts[0] === '' || parts[1] === '') {
+    return null
+  }
+  const category = parts[0] as Category
+  if (!CATEGORIES.includes(category)) {
+    return null
+  }
+  return { category, entityRef: decodeURIComponent(parts[1]) }
+}
+
+function writeHash(category: Category, entityRef: string): void {
+  window.history.replaceState(
+    null,
+    '',
+    `#/${category}/${encodeURIComponent(entityRef)}`,
+  )
+}
+
+function clearHash(): void {
+  window.history.replaceState(
+    null,
+    '',
+    window.location.pathname + window.location.search,
+  )
+}
+
+/**
+ * Open one entity's contents view. The view is keyed by the selection, so
+ * opening another entity (or closing and reopening) mounts a fresh read and
+ * discards the previous view by construction — no stale contents can
+ * outlive the selection they belonged to.
+ */
+function openEntity(entity: MergedEntity): void {
+  selection.value = {
+    category: entity.category,
+    entityRef: entity.entityRef,
+    name: entity.name,
+  }
+  writeHash(entity.category, entity.entityRef)
+}
+
+function closeEntity(): void {
+  selection.value = null
+  clearHash()
+}
+
+/** Restore the hash selection once the tree it names has loaded. */
+function restoreSelection(): void {
+  if (state.value.phase !== 'ready') {
+    return
+  }
+  const restored = readHash()
+  if (restored === null) {
+    return
+  }
+  const entity = state.value.branches
+    .flatMap((branch) => branch.entities)
+    .find(
+      (candidate) =>
+        candidate.category === restored.category &&
+        candidate.entityRef === restored.entityRef,
+    )
+  if (entity === undefined) {
+    clearHash()
+    return
+  }
+  openEntity(entity)
+}
 
 /** Categories start expanded; the toggle collapses one at a time. */
 const collapsed = ref<Record<Category, boolean>>({
@@ -71,7 +164,10 @@ async function load(): Promise<void> {
   }
 }
 
-onMounted(load)
+onMounted(async () => {
+  await load()
+  restoreSelection()
+})
 
 function isExpanded(category: Category): boolean {
   return !collapsed.value[category]
@@ -127,113 +223,135 @@ const problemDescription = computed(() => {
         </p>
       </header>
 
-      <p v-if="state.phase === 'loading'" class="text-sm opacity-70">
-        Loading entities…
-      </p>
+      <!-- The browse tree; the entity-contents view replaces it while a
+           selection is open (issue #23). -->
+      <template v-if="selection === null">
+        <p v-if="state.phase === 'loading'" class="text-sm opacity-70">
+          Loading entities…
+        </p>
 
-      <template v-else-if="state.phase === 'failed'">
-        <UAlert
-          color="error"
-          title="Could not load entities"
-          :description="state.message"
-        />
-        <div>
-          <UButton @click="load">Retry</UButton>
-        </div>
-      </template>
+        <template v-else-if="state.phase === 'failed'">
+          <UAlert
+            color="error"
+            title="Could not load entities"
+            :description="state.message"
+          />
+          <div>
+            <UButton @click="load">Retry</UButton>
+          </div>
+        </template>
 
-      <template v-else>
-        <UAlert
-          v-if="state.stream.providers.length === 0"
-          color="info"
-          title="No Providers are configured."
-          description="Set PARA_PROVIDERS to connect Source Apps, then restart the backend."
-        />
+        <template v-else>
+          <UAlert
+            v-if="state.stream.providers.length === 0"
+            color="info"
+            title="No Providers are configured."
+            description="Set PARA_PROVIDERS to connect Source Apps, then restart the backend."
+          />
 
-        <UAlert
-          v-if="state.stream.end.status === 'partial'"
-          color="warning"
-          title="Stream ended with status &quot;partial&quot;"
-          :description="problemDescription"
-        />
-        <UAlert
-          v-if="state.stream.end.status === 'failed'"
-          color="error"
-          title="Stream ended with status &quot;failed&quot;"
-          :description="problemDescription"
-        />
+          <UAlert
+            v-if="state.stream.end.status === 'partial'"
+            color="warning"
+            title="Stream ended with status &quot;partial&quot;"
+            :description="problemDescription"
+          />
+          <UAlert
+            v-if="state.stream.end.status === 'failed'"
+            color="error"
+            title="Stream ended with status &quot;failed&quot;"
+            :description="problemDescription"
+          />
 
-        <!-- The Provider legend explains the contributor dots below. -->
-        <div
-          v-if="state.stream.providers.length > 0"
-          class="flex flex-wrap items-center gap-3 text-sm"
-        >
-          <span
-            v-for="provider in state.stream.providers"
-            :key="provider.id"
-            class="inline-flex items-center gap-1.5"
-            :title="
-              provider.sourceAppName
-                ? `${provider.displayName} (${provider.sourceAppName})`
-                : provider.displayName
-            "
+          <!-- The Provider legend explains the contributor dots below. -->
+          <div
+            v-if="state.stream.providers.length > 0"
+            class="flex flex-wrap items-center gap-3 text-sm"
           >
             <span
-              class="inline-block h-2.5 w-2.5 rounded-full"
-              :style="{ backgroundColor: dotColor(provider.id) }"
-            />
-            {{ provider.displayName }}
-          </span>
-        </div>
-
-        <section
-          v-for="branch in state.branches"
-          :key="branch.category"
-          class="flex flex-col gap-1"
-        >
-          <button
-            type="button"
-            class="flex items-center gap-2 text-left font-medium"
-            :aria-expanded="isExpanded(branch.category)"
-            :aria-controls="`category-${branch.category}`"
-            @click="toggle(branch.category)"
-          >
-            <span aria-hidden="true">{{
-              isExpanded(branch.category) ? '▾' : '▸'
-            }}</span>
-            {{ CATEGORY_LABELS[branch.category] }} ({{
-              branch.entities.length
-            }})
-          </button>
-          <ul
-            v-show="isExpanded(branch.category)"
-            :id="`category-${branch.category}`"
-            class="flex flex-col gap-1 pl-6"
-          >
-            <li
-              v-for="entity in branch.entities"
-              :key="entity.entityRef"
-              class="flex items-center gap-2"
+              v-for="provider in state.stream.providers"
+              :key="provider.id"
+              class="inline-flex items-center gap-1.5"
+              :title="
+                provider.sourceAppName
+                  ? `${provider.displayName} (${provider.sourceAppName})`
+                  : provider.displayName
+              "
             >
-              <span>{{ entity.name }}</span>
-              <span class="inline-flex items-center gap-1">
-                <span
-                  v-for="contributor in entity.contributors"
-                  :key="contributor"
-                  role="img"
-                  class="inline-block h-2.5 w-2.5 rounded-full"
-                  :style="{ backgroundColor: dotColor(contributor) }"
-                  :title="providerLabel(contributor)"
-                  :aria-label="`Contributed by ${providerLabel(contributor)}`"
-                />
-              </span>
-            </li>
-            <li v-if="branch.entities.length === 0" class="text-sm opacity-70">
-              No entities in this category.
-            </li>
-          </ul>
-        </section>
+              <span
+                class="inline-block h-2.5 w-2.5 rounded-full"
+                :style="{ backgroundColor: dotColor(provider.id) }"
+              />
+              {{ provider.displayName }}
+            </span>
+          </div>
+
+          <section
+            v-for="branch in state.branches"
+            :key="branch.category"
+            class="flex flex-col gap-1"
+          >
+            <button
+              type="button"
+              class="flex items-center gap-2 text-left font-medium"
+              :aria-expanded="isExpanded(branch.category)"
+              :aria-controls="`category-${branch.category}`"
+              @click="toggle(branch.category)"
+            >
+              <span aria-hidden="true">{{
+                isExpanded(branch.category) ? '▾' : '▸'
+              }}</span>
+              {{ CATEGORY_LABELS[branch.category] }} ({{
+                branch.entities.length
+              }})
+            </button>
+            <ul
+              v-show="isExpanded(branch.category)"
+              :id="`category-${branch.category}`"
+              class="flex flex-col gap-1 pl-6"
+            >
+              <li
+                v-for="entity in branch.entities"
+                :key="entity.entityRef"
+                class="flex items-center gap-2"
+              >
+                <button
+                  type="button"
+                  class="text-left hover:underline"
+                  @click="openEntity(entity)"
+                >
+                  {{ entity.name }}
+                </button>
+                <span class="inline-flex items-center gap-1">
+                  <span
+                    v-for="contributor in entity.contributors"
+                    :key="contributor"
+                    role="img"
+                    class="inline-block h-2.5 w-2.5 rounded-full"
+                    :style="{ backgroundColor: dotColor(contributor) }"
+                    :title="providerLabel(contributor)"
+                    :aria-label="`Contributed by ${providerLabel(contributor)}`"
+                  />
+                </span>
+              </li>
+              <li
+                v-if="branch.entities.length === 0"
+                class="text-sm opacity-70"
+              >
+                No entities in this category.
+              </li>
+            </ul>
+          </section>
+        </template>
       </template>
+
+      <EntityContents
+        v-else
+        :key="`${selection.category}/${selection.entityRef}`"
+        :category="selection.category"
+        :entity-ref="selection.entityRef"
+        :name="selection.name"
+        @close="closeEntity"
+      />
     </main>
   </UApp>
 </template>

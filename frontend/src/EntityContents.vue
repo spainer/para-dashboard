@@ -1,0 +1,257 @@
+<script setup lang="ts">
+/**
+ * The entity-contents view for one selected PARA entity (issue #23).
+ *
+ * Every open reads all configured Providers fresh — including Providers
+ * that did not list the entity — and never fetches bodies: files arrive as
+ * download links, notes as metadata, task lists as trees. The parent
+ * remounts this component per selection, so a previous view can never
+ * outlive the selection it belonged to, and the view keeps loading,
+ * explicit emptiness, and confirmed absence distinct.
+ */
+import { computed, onMounted, ref } from 'vue'
+import UAlert from '@nuxt/ui/components/Alert.vue'
+import UButton from '@nuxt/ui/components/Button.vue'
+
+import TaskNode from './TaskNode.vue'
+import {
+  parseContentsStream,
+  type Category,
+  type ContentsResult,
+  type ContentsStream,
+  type ContentsTask,
+} from './stream'
+
+const props = defineProps<{
+  category: Category
+  entityRef: string
+  name: string
+}>()
+
+const emit = defineEmits<{ close: [] }>()
+
+type LoadState =
+  | { phase: 'loading' }
+  | { phase: 'ready'; stream: ContentsStream }
+  | { phase: 'failed'; message: string }
+
+const state = ref<LoadState>({ phase: 'loading' })
+
+const CATEGORY_LABELS: Record<Category, string> = {
+  projects: 'Projects',
+  areas: 'Areas',
+  resources: 'Resources',
+  archives: 'Archives',
+}
+
+/**
+ * Read the entity's contents fresh over a relative, same-origin request —
+ * the documented contents route, never a cached view. Issue #27 owns
+ * progressive rendering; this slice parses the whole stream once it lands.
+ */
+async function load(): Promise<void> {
+  state.value = { phase: 'loading' }
+  try {
+    const response = await fetch(`/api/v1/${props.category}/${props.entityRef}`)
+    const text = await response.text()
+    if (!response.ok) {
+      throw new Error(`Request failed with HTTP ${response.status}.`)
+    }
+    state.value = { phase: 'ready', stream: parseContentsStream(text) }
+  } catch (error) {
+    state.value = {
+      phase: 'failed',
+      message: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
+onMounted(load)
+
+/** The display name behind a Provider ID on this stream's start line. */
+function providerLabel(id: string): string {
+  if (state.value.phase !== 'ready') {
+    return id
+  }
+  const summary = state.value.stream.providers.find(
+    (provider) => provider.id === id,
+  )
+  return summary ? summary.displayName : id
+}
+
+const results = computed<ContentsResult[]>(() =>
+  state.value.phase === 'ready' ? state.value.stream.results : [],
+)
+
+/** One item attributed to the Provider that contributed it. */
+function entries<T>(
+  pick: (result: ContentsResult) => T[],
+): { providerId: string; item: T }[] {
+  return results.value.flatMap((result) =>
+    pick(result).map((item) => ({ providerId: result.providerId, item })),
+  )
+}
+
+const fileEntries = computed(() => entries((result) => result.files))
+const noteEntries = computed(() => entries((result) => result.notes))
+const taskListEntries = computed(() => entries((result) => result.taskLists))
+
+const hasContents = computed(
+  () =>
+    fileEntries.value.length > 0 ||
+    noteEntries.value.length > 0 ||
+    taskListEntries.value.length > 0,
+)
+
+function countTasks(tasks: ContentsTask[]): number {
+  return tasks.reduce(
+    (total, task) => total + 1 + countTasks(task.children),
+    0,
+  )
+}
+
+const taskCount = computed(() =>
+  taskListEntries.value.reduce(
+    (total, entry) => total + countTasks(entry.item.tasks),
+    0,
+  ),
+)
+
+/** One line per Provider error, for the partial/failed alerts. */
+const problemDescription = computed(() => {
+  if (state.value.phase !== 'ready') {
+    return ''
+  }
+  return state.value.stream.results
+    .flatMap((result) =>
+      result.errors.map((error) => `${result.providerId}: ${error.message}`),
+    )
+    .join('; ')
+})
+</script>
+
+<template>
+  <div class="flex flex-col gap-4">
+    <div class="flex flex-col gap-1">
+      <button
+        type="button"
+        class="self-start text-sm underline"
+        @click="emit('close')"
+      >
+        ← All categories
+      </button>
+      <h2 class="text-xl font-semibold">{{ props.name }}</h2>
+      <p class="text-sm opacity-70">{{ CATEGORY_LABELS[props.category] }}</p>
+    </div>
+
+    <p v-if="state.phase === 'loading'" class="text-sm opacity-70">
+      Loading contents…
+    </p>
+
+    <template v-else-if="state.phase === 'failed'">
+      <UAlert
+        color="error"
+        title="Could not load contents"
+        :description="state.message"
+      />
+      <div>
+        <UButton @click="load">Retry</UButton>
+      </div>
+    </template>
+
+    <template v-else>
+      <!-- Confirmed absence: every Provider answered, none reports the entity. -->
+      <UAlert
+        v-if="state.stream.end.status === 'absent'"
+        color="info"
+        title="No Provider reports this entity."
+        description="Every configured Provider confirmed the entity does not exist."
+      />
+
+      <template v-else>
+        <UAlert
+          v-if="state.stream.end.status === 'partial'"
+          color="warning"
+          title="Stream ended with status &quot;partial&quot;"
+          :description="problemDescription"
+        />
+        <UAlert
+          v-if="state.stream.end.status === 'failed'"
+          color="error"
+          title="Stream ended with status &quot;failed&quot;"
+          :description="problemDescription"
+        />
+
+        <!-- Explicit emptiness: presence is confirmed, the contents are none.
+             Distinct from confirmed absence above. -->
+        <p
+          v-if="state.stream.end.status === 'success' && !hasContents"
+          class="text-sm opacity-70"
+        >
+          This entity has no files, notes, or tasks.
+        </p>
+
+        <section v-if="fileEntries.length > 0" class="flex flex-col gap-1">
+          <h3 class="font-medium">Files ({{ fileEntries.length }})</h3>
+          <ul class="flex flex-col gap-1">
+            <li
+              v-for="entry in fileEntries"
+              :key="`${entry.providerId}/${entry.item.relativePath}`"
+              class="flex flex-wrap items-center gap-2"
+            >
+              <a :href="entry.item.downloadUrl" class="underline">
+                {{ entry.item.title }}
+              </a>
+              <span class="text-sm opacity-70">
+                {{ providerLabel(entry.providerId)
+                }}<template v-if="entry.item.sizeBytes !== undefined">
+                  · {{ entry.item.sizeBytes }} bytes</template
+                >
+              </span>
+            </li>
+          </ul>
+        </section>
+
+        <section v-if="noteEntries.length > 0" class="flex flex-col gap-1">
+          <h3 class="font-medium">Notes ({{ noteEntries.length }})</h3>
+          <ul class="flex flex-col gap-1">
+            <li
+              v-for="entry in noteEntries"
+              :key="`${entry.providerId}/${entry.item.relativePath}`"
+              class="flex flex-wrap items-center gap-2"
+            >
+              <span>{{ entry.item.title }}</span>
+              <span class="text-sm opacity-70">
+                {{ entry.item.relativePath }} ·
+                {{ providerLabel(entry.providerId) }}
+              </span>
+            </li>
+          </ul>
+        </section>
+
+        <section v-if="taskListEntries.length > 0" class="flex flex-col gap-2">
+          <h3 class="font-medium">Tasks ({{ taskCount }})</h3>
+          <div
+            v-for="entry in taskListEntries"
+            :key="`${entry.providerId}/${entry.item.name}`"
+            class="flex flex-col gap-1"
+          >
+            <h4 class="text-sm font-medium">
+              {{ entry.item.name }}
+              <span class="opacity-70">
+                · {{ providerLabel(entry.providerId) }}
+              </span>
+            </h4>
+            <ul class="flex flex-col gap-1">
+              <TaskNode
+                v-for="(task, index) in entry.item.tasks"
+                :key="index"
+                :task="task"
+              />
+            </ul>
+          </div>
+        </section>
+      </template>
+    </template>
+  </div>
+</template>
