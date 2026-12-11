@@ -5,6 +5,27 @@ import { defineConfig } from '@playwright/test'
 // pattern as vite.config.ts).
 declare const process: { env: Record<string, string | undefined> }
 
+// The e2e stack runs against the sample Provider plugin (providers/sample,
+// a backend dev dependency): two independent records whose normalized entity
+// names overlap ("Travel"/"travel", "Gym Membership"/"gym  membership"), so
+// the browse journey verifies a merged category tree. A deployment
+// configures its own Providers through PARA_PROVIDERS (README: "Provider
+// configuration"); this is the development default, matching dev.sh.
+const SAMPLE_PROVIDERS = JSON.stringify([
+  {
+    id: 'alpha',
+    displayName: 'Alpha',
+    plugin: 'sample',
+    settings: { variant: 'alpha' },
+  },
+  {
+    id: 'beta',
+    displayName: 'Beta',
+    plugin: 'sample',
+    settings: { variant: 'beta' },
+  },
+])
+
 // Both services share one lifecycle: the suite starts them with the
 // documented commands (README: "Starting the dashboard" and
 // "Backend/Frontend: install and start"), waits up to two minutes for each
@@ -12,11 +33,23 @@ declare const process: { env: Record<string, string | undefined> }
 // reuses a server, so an occupied port fails the run instead of silently
 // testing a stranger; outside CI an already-running stack (for example
 // ./dev.sh) is reused as-is.
-function service(command: string, cwd: string, url: string) {
+function service(
+  command: string,
+  cwd: string,
+  url: string,
+  env: Record<string, string> = {},
+) {
   return {
     command,
     cwd,
     url,
+    // Playwright's webServer env takes string values only; drop the
+    // undefined holes process.env can carry.
+    env: Object.fromEntries(
+      Object.entries({ ...process.env, ...env }).filter(
+        (entry): entry is [string, string] => entry[1] !== undefined,
+      ),
+    ),
     reuseExistingServer: !process.env.CI,
     timeout: 120_000,
     stdout: 'pipe' as const,
@@ -32,11 +65,13 @@ export default defineConfig({
     baseURL: 'http://localhost:5173',
   },
   webServer: [
-    // Litestar, gated on the contract's zero-Provider stream answering 200.
+    // Litestar, gated on the entity stream answering 200 with the sample
+    // Providers configured.
     service(
       'uv run uvicorn para_dashboard.app:create_app --factory --host 127.0.0.1 --port 8000',
       '../backend',
       'http://127.0.0.1:8000/api/v1/entities',
+      { PARA_PROVIDERS: SAMPLE_PROVIDERS },
     ),
     // Vite, gated through the proxy: the suite only starts once the
     // documented browser-to-API route answers end to end.

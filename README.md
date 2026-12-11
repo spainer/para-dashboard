@@ -7,12 +7,15 @@ API; the frontend is a [Vue 3](https://vuejs.org) app built with
 [`GLOSSARY.md`](GLOSSARY.md) for the domain vocabulary and
 [`docs/openapi.yaml`](docs/openapi.yaml) for the v1 REST contract.
 
-The current milestone bootstraps both projects and implements the four
-documented `/api/v1` routes in their zero-Provider slice. No Provider runtime
-is configured yet, so `GET /api/v1/entities` legitimately streams a start line
-with no Providers and an end line with `success`, contents reads end `absent`,
-item reads report the owning Provider as unknown, and undocumented `/api/v1`
-paths return the documented `route_not_found` problem 404.
+The current milestone (issue #22) implements the Provider runtime and entity
+browsing: `GET /api/v1/entities` streams one result per configured Provider,
+and the page renders the merged result as a collapsible PARA category tree.
+Providers are deployment configuration (`PARA_PROVIDERS`, read at startup);
+with it unset the dashboard legitimately streams a start line with no
+Providers and an end line with `success`. Entity contents, downloads, notes,
+and tasks are later slices (#23–#25): contents reads end `absent` for now,
+item reads report the owning Provider as unavailable, and undocumented
+`/api/v1` paths return the documented `route_not_found` problem 404.
 
 ## Repository layout
 
@@ -21,6 +24,7 @@ paths return the documented `route_not_found` problem 404.
 | `dev.sh`    | One-command dev launcher: both services, one action   |
 | `backend/`  | Litestar app, uv-managed, package `para_dashboard`    |
 | `frontend/` | Vue 3 + Nuxt UI + Vite app                            |
+| `providers/`| Independently packaged Provider plugins (sample)      |
 | `docs/`     | REST contract (`openapi.yaml`), agent and domain docs |
 | `.github/`  | CI push checks: pytest, Vitest, Playwright            |
 
@@ -166,6 +170,63 @@ Run the tests (they exercise the HTTP boundary only, no server needed):
 uv run pytest
 ```
 
+### Provider configuration
+
+Providers are deployment configuration, read once at startup — restart the
+backend to apply changes. Two environment variables control it:
+
+| Variable                        | Meaning                                                        |
+| ------------------------------- | -------------------------------------------------------------- |
+| `PARA_PROVIDERS`                | JSON list of Provider records. Unset: the dashboard runs with no Providers. |
+| `PARA_PROVIDER_TIMEOUT_SECONDS` | Per-Provider enumeration timeout in seconds; default `15`.     |
+
+Each record configures one Provider instance:
+
+```json
+[
+  {
+    "id": "alpha",
+    "displayName": "Alpha",
+    "plugin": "sample",
+    "settings": { "variant": "alpha" },
+    "credentials": { "token": "..." }
+  }
+]
+```
+
+- `id` and `displayName` are required. The `id` is what the `providerId`
+  query filter and the item routes refer to.
+- `plugin` names the entry point in the `para_dashboard.providers`
+  entry-point group. The dashboard discovers the plugin through the entry
+  point and never imports it.
+- `settings` and `credentials` go to the plugin's factory at activation. The
+  dashboard never logs or serves them — not even when activation fails.
+- Malformed configuration fails startup: invalid JSON, a missing, blank, or
+  duplicated `id`, or an unknown field all raise and the app never serves
+  traffic.
+- A Provider whose plugin cannot load or activate is isolated: its stream
+  result reports `provider_unavailable` while every other Provider stays
+  active. A read that exceeds the timeout reports `provider_timeout` — a
+  failure, never a silent absence.
+
+### Sample Provider plugin
+
+`providers/sample` is an independently packaged plugin — its own
+distribution, registered in the `para_dashboard.providers` entry-point group —
+so it exercises the plugin contract a real Source App plugin uses. It is a
+backend dev dependency (`uv sync` in `backend/` installs it), registered
+under the entry-point name `sample`, and serves deterministic data selected
+by its `variant` setting: `alpha` and `beta` are clean datasets whose
+normalized entity names overlap (`"Travel"`/`"travel"`,
+`"Gym Membership"`/`"gym  membership"`) so the browse UI has something to
+merge; `empty`, `collide`, `issue`, `slow`, `broken`, `blank-name`, and
+`bad-category` reproduce the timeout, collision, issue, and
+contract-violation behaviors in development and tests. It ships no Source App
+connection. Item reads (#23–#25) are not served and fail loudly.
+
+`./dev.sh` and the Playwright suite default to two sample records (alpha and
+beta); a deployment overrides `PARA_PROVIDERS` with its own.
+
 ## Frontend: install and start
 
 Normally `./dev.sh` starts the frontend; these steps are for running or
@@ -209,7 +270,8 @@ domain is allowed through `PARA_DEV_ALLOWED_HOSTS`.
 
 ## Smoke verifications
 
-With both servers running, the bootstrap can be verified three ways:
+With both servers running (`./dev.sh` defaults to the two sample Providers),
+the dashboard can be verified three ways:
 
 1. **Independent backend read** — no frontend involved:
 
@@ -218,19 +280,29 @@ With both servers running, the bootstrap can be verified three ways:
    ```
 
    Expect `200`, `content-type: application/x-ndjson`,
-   `cache-control: no-store`, and a body of two lines:
+   `cache-control: no-store`, and a stream of: a start line listing the two
+   configured sample Providers (configuration order), one result line per
+   Provider in completion order, and an end line:
 
    ```text
-   {"type":"start","providers":[]}
+   {"type":"start","providers":[{"id":"alpha","displayName":"Alpha","sourceAppName":"PARA Sample"},{"id":"beta","displayName":"Beta","sourceAppName":"PARA Sample"}]}
+   {"type":"provider","providerId":"alpha","status":"success","entities":[...],"errors":[]}
+   {"type":"provider","providerId":"beta","status":"success","entities":[...],"errors":[]}
    {"type":"end","status":"success"}
    ```
 
-2. **Relative same-origin read from the minimal page** — open
+   With `PARA_PROVIDERS` unset the stream is the documented zero-Provider
+   pair: `{"type":"start","providers":[]}` then
+   `{"type":"end","status":"success"}`.
+
+2. **Relative same-origin read from the browse page** — open
    `http://localhost:5173/` in a browser. The page fetches
-   `/api/v1/entities` relatively on mount, parses the stream, and shows
-   "Smoke read succeeded" with `status "success"` and `0 Provider(s)
-   selected`. The button re-runs the read. The same request can be checked
-   with curl through the proxy:
+   `/api/v1/entities` relatively on mount, parses the stream, merges it by
+   `(category, entityRef)`, and renders the collapsible PARA category tree:
+   Projects, Areas, Resources, Archives. `"Travel"` and `"travel"` appear as
+   one row with two contributor dots (Alpha and Beta), spelled by the lowest
+   Provider ID; the Provider legend above the tree explains the dots. The
+   same request can be checked with curl through the proxy:
 
    ```bash
    curl -i http://localhost:5173/api/v1/entities
@@ -271,16 +343,17 @@ run when any check fails. Three jobs run in parallel:
 | ---------- | -------------------------------------------------------------------------------- |
 | `backend`  | `uv run pytest` in `backend/` — the HTTP-boundary API tests.                     |
 | `frontend` | `npm ci`, `npm run type-check`, and `npm run test` (Vitest) in `frontend/`.      |
-| `browser`  | `npm run test:e2e` — the Playwright Chromium smoke suite against the live stack. |
+| `browser`  | `npm run test:e2e` — the Playwright Chromium browse suite against the live stack. |
 
-The checks need no production credentials: the app runs with no Providers
-configured, and the jobs use only the repository's own tooling. The browser
-job starts the documented services itself — Litestar on 8000, Vite on 5173 —
-and fails the run if either does not become ready in time; Vite's readiness
-check goes through the proxy, so the suite only starts once the
-browser-to-API route answers end to end. Every `v*` tag push runs the same
-checks; release publication (a separate workflow) restricts itself to the
-canonical `vMAJOR.MINOR.PATCH` form.
+The checks need no production credentials: the backend tests are hermetic
+about Provider configuration, and the browser job runs the repository's own
+sample Provider plugin with deterministic local data. The browser job starts
+the documented services itself — Litestar on 8000 with the sample Providers
+configured, Vite on 5173 — and fails the run if either does not become ready
+in time; Vite's readiness check goes through the proxy, so the suite only
+starts once the browser-to-API route answers end to end. Every `v*` tag push
+runs the same checks; release publication (a separate workflow) restricts
+itself to the canonical `vMAJOR.MINOR.PATCH` form.
 
 Run the same checks locally:
 
@@ -292,7 +365,7 @@ npm ci                               # once per checkout
 npm run type-check                   # vue-tsc
 npm run test                         # Vitest unit tests
 npx playwright install --with-deps chromium   # once per machine
-npm run test:e2e                     # browser smoke suite
+npm run test:e2e                     # browser browse suite
 ```
 
 Outside CI, `npm run test:e2e` reuses an already-running stack (for example

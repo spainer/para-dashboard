@@ -22,6 +22,14 @@ testpaths = ["tests"]
 dev = [
     "httpx>=0.29.0",
     "jsonschema>=4.23",
+    # The deterministic sample Provider plugin (providers/sample): an
+    # independent distribution registered in the para_dashboard.providers
+    # entry-point group, installed here so the dev stack and tests get
+    # sample data through the real plugin mechanism.
+    "para-dashboard-sample-provider",
     "pytest>=9.2.0",
     "pyyaml>=6.0",
 ]
+
+[tool.uv.sources]
+para-dashboard-sample-provider = { path = "../providers/sample", editable = true }

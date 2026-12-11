@@ -185,6 +185,15 @@ main() {
     fi
   done
 
+  # Default sample data for development (issue #22): two independent sample
+  # Provider records whose normalized entity names overlap ("Travel"/"travel",
+  # "Gym Membership"/"gym  membership"), so the browse UI has something to
+  # merge and both category trees fill in. A deployment overrides this by
+  # exporting PARA_PROVIDERS itself before running the launcher; Provider
+  # configuration applies on restart (wayfinder #10).
+  DEFAULT_PROVIDERS='[{"id":"alpha","displayName":"Alpha","plugin":"sample","settings":{"variant":"alpha"}},{"id":"beta","displayName":"Beta","plugin":"sample","settings":{"variant":"beta"}}]'
+  export PARA_PROVIDERS="${PARA_PROVIDERS:-$DEFAULT_PROVIDERS}"
+
   log "dev.sh: starting backend  (uvicorn on 127.0.0.1:$BACKEND_PORT)"
   (cd "$ROOT_DIR/backend" && exec uv run uvicorn para_dashboard.app:create_app \
     --factory --host 127.0.0.1 --port "$BACKEND_PORT") &

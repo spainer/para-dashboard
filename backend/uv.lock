@@ -437,6 +437,7 @@ dependencies = [
 dev = [
     { name = "httpx" },
     { name = "jsonschema" },
+    { name = "para-dashboard-sample-provider" },
     { name = "pytest" },
     { name = "pyyaml" },
 ]
@@ -451,9 +452,15 @@ requires-dist = [
 dev = [
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "jsonschema", specifier = ">=4.23" },
+    { name = "para-dashboard-sample-provider", editable = "../providers/sample" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pyyaml", specifier = ">=6.0" },
 ]
+
+[[package]]
+name = "para-dashboard-sample-provider"
+version = "0.1.0"
+source = { editable = "../providers/sample" }
 
 [[package]]
 name = "pluggy"

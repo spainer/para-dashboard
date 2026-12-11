@@ -1,14 +1,15 @@
 name: CI
 
 # Push checks (issue #21, resolving #12): pytest, Vitest, and the Playwright
-# browser smoke suite run against every branch push and every v* tag push,
-# on the commit being pushed. The browser job starts the documented services
-# (README: "Backend/Frontend: install and start"); the other jobs run the
-# documented test commands. No production credentials are needed: the app
-# runs with no Providers configured and the jobs use only the repository's
-# own tooling. A job fails the run when its tests fail. Any v* tag runs the
-# same checks; release publication stays a separate workflow, restricted to
-# the canonical vMAJOR.MINOR.PATCH form.
+# browser suite run against every branch push and every v* tag push, on the
+# commit being pushed. The browser job starts the documented services (README:
+# "Backend/Frontend: install and start") with the repository's sample Provider
+# plugin configured; the other jobs run the documented test commands. No
+# production credentials are needed: the backend tests are hermetic about
+# Provider configuration and the browser job uses deterministic local sample
+# data. A job fails the run when its tests fail. Any v* tag runs the same
+# checks; release publication stays a separate workflow, restricted to the
+# canonical vMAJOR.MINOR.PATCH form.
 on:
   push:
     branches: ['**']
@@ -80,8 +81,9 @@ jobs:
         working-directory: frontend
         run: npx playwright install --with-deps chromium
       # playwright.config.ts starts the documented services itself (Litestar
-      # on 8000, Vite on 5173) and fails the run when one does not become
-      # ready in time; the suite drives the real browser-to-5173 API route.
-      - name: Run the Playwright smoke suite
+      # on 8000 with the sample Providers configured, Vite on 5173) and fails
+      # the run when one does not become ready in time; the suite drives the
+      # real browser-to-5173 API route.
+      - name: Run the Playwright browse suite
         working-directory: frontend
         run: npm run test:e2e
