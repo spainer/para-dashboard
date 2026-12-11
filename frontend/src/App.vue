@@ -8,6 +8,7 @@ import EntityContents from './EntityContents.vue'
 import {
   CATEGORIES,
   parseEntityStream,
+  providerDisplayName,
   type Category,
   type EntityStream,
 } from './stream'
@@ -141,6 +142,9 @@ const FALLBACK_COLOR = '#9ca3af'
  * Read the entity list over a relative, same-origin request, parse the
  * documented stream, and merge it into the category tree. Issue #27 owns
  * progressive rendering; this slice parses the whole stream once it lands.
+ *
+ * Every successful load ends by honoring the URL hash, so a reload — or a
+ * Retry after a failed first load — restores the open selection (issue #23).
  */
 async function load(): Promise<void> {
   state.value = { phase: 'loading' }
@@ -156,6 +160,7 @@ async function load(): Promise<void> {
       stream,
       branches: mergeEntities(stream.results),
     }
+    restoreSelection()
   } catch (error) {
     state.value = {
       phase: 'failed',
@@ -164,10 +169,7 @@ async function load(): Promise<void> {
   }
 }
 
-onMounted(async () => {
-  await load()
-  restoreSelection()
-})
+onMounted(load)
 
 function isExpanded(category: Category): boolean {
   return !collapsed.value[category]
@@ -182,10 +184,7 @@ function providerLabel(id: string): string {
   if (state.value.phase !== 'ready') {
     return id
   }
-  const summary = state.value.stream.providers.find(
-    (provider) => provider.id === id,
-  )
-  return summary ? summary.displayName : id
+  return providerDisplayName(state.value.stream.providers, id)
 }
 
 function dotColor(id: string): string {

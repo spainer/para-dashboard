@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
-from typing import Literal, get_args
+from typing import Literal, NamedTuple, get_args
 from urllib.parse import quote
 
 from litestar import Request, Response, Router, get
@@ -383,31 +383,47 @@ async def _contents_stream(
     yield _json_line({"type": "end", "status": _contents_end_status(outcomes)})
 
 
+class _ItemParams(NamedTuple):
+    """The decoded parameters of an item route, or ``None`` values and a
+    problem response when validation failed."""
+
+    provider_id: str | None
+    entity_name: str | None
+    relative_path: str | None
+    error: Response | None
+
+
 def _item_params(
     category: str, entity_ref: str, provider_id: str, relative_path: str
-) -> tuple[str | None, str | None, str | None, Response | None]:
+) -> _ItemParams:
     """Validate all four item route parameters, in documented order.
 
-    Returns the decoded Provider ID, the decoded entity name, the decoded
-    relative path, and ``None``, or three ``None``s and a problem response.
-    The entity name reaches the runtime as decoded: Providers normalize per
-    the contract, and the request's ``entityRef`` is already canonical.
+    Returns the decoded Provider ID, entity name, and relative path with a
+    ``None`` error, or ``None`` values and a problem response. The entity
+    name reaches the runtime as decoded: Providers normalize per the
+    contract, and the request's ``entityRef`` is already canonical.
     """
     entity_name, error = _validate_entity_params(category, entity_ref)
     if error is not None:
-        return None, None, None, error
+        return _ItemParams(None, None, None, error)
     try:
         provider_id_value = decode_segment(provider_id)
     except InvalidReferenceError:
-        return None, None, None, problem_response(400, "invalid_request", _PROVIDER_ID_DETAIL)
+        return _ItemParams(
+            None, None, None, problem_response(400, "invalid_request", _PROVIDER_ID_DETAIL)
+        )
     if provider_id_value == "":
-        return None, None, None, problem_response(400, "invalid_request", _PROVIDER_ID_DETAIL)
+        return _ItemParams(
+            None, None, None, problem_response(400, "invalid_request", _PROVIDER_ID_DETAIL)
+        )
     try:
         # The path converter captures the remainder with its leading slash.
         relative_path_value = decode_relative_path(relative_path.removeprefix("/"))
     except InvalidReferenceError:
-        return None, None, None, problem_response(400, "invalid_request", _RELATIVE_PATH_DETAIL)
-    return provider_id_value, entity_name, relative_path_value, None
+        return _ItemParams(
+            None, None, None, problem_response(400, "invalid_request", _RELATIVE_PATH_DETAIL)
+        )
+    return _ItemParams(provider_id_value, entity_name, relative_path_value, None)
 
 
 def _item_provider(
@@ -499,17 +515,15 @@ async def download_file(
     relative_path: FromPath[str],
 ) -> Response:
     """Download one file as an attachment."""
-    provider_id_value, entity_name, relative_path_value, error = _item_params(
-        category, entity_ref, provider_id, relative_path
-    )
-    if error is not None:
-        return error
-    provider, error = _item_provider(request, provider_id_value)
+    params = _item_params(category, entity_ref, provider_id, relative_path)
+    if params.error is not None:
+        return params.error
+    provider, error = _item_provider(request, params.provider_id)
     if error is not None:
         return error
     runtime: ProviderRuntime = request.app.state["provider_runtime"]
     outcome = await runtime.open_file(
-        provider, (category, entity_name), relative_path_value
+        provider, (category, params.entity_name), params.relative_path
     )
     if outcome.status == "absent":
         return problem_response(404, "file_not_found", _FILE_NOT_FOUND_DETAIL)
@@ -544,17 +558,15 @@ async def read_note_body(
     relative_path: FromPath[str],
 ) -> Response:
     """Read one note's Obsidian Markdown."""
-    provider_id_value, entity_name, relative_path_value, error = _item_params(
-        category, entity_ref, provider_id, relative_path
-    )
-    if error is not None:
-        return error
-    provider, error = _item_provider(request, provider_id_value)
+    params = _item_params(category, entity_ref, provider_id, relative_path)
+    if params.error is not None:
+        return params.error
+    provider, error = _item_provider(request, params.provider_id)
     if error is not None:
         return error
     runtime: ProviderRuntime = request.app.state["provider_runtime"]
     outcome = await runtime.read_note(
-        provider, (category, entity_name), relative_path_value
+        provider, (category, params.entity_name), params.relative_path
     )
     if outcome.status == "absent":
         return problem_response(404, "note_not_found", _NOTE_NOT_FOUND_DETAIL)

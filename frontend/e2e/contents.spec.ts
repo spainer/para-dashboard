@@ -51,6 +51,20 @@ test('opens an entity, reads fresh contents, and restores the selection on reloa
   )
   await expect(page.getByText('53 bytes')).toHaveCount(2)
 
+  // The download link is a real route, verified over HTTP through the
+  // same-origin proxy: it serves the file as an attachment, not a body
+  // read by the contents view.
+  const download = await page.request.get(
+    '/api/v1/projects/travel/files/alpha/Files/Checklist.pdf',
+  )
+  expect(download.status()).toBe(200)
+  expect(download.headers()['content-type']).toBe('application/pdf')
+  expect(download.headers()['content-disposition']).toBe(
+    // The download's filename is independent of the item's relative path.
+    'attachment; filename="sample-checklist.pdf"',
+  )
+  expect(await download.body()).toHaveLength(53)
+
   // Notes are metadata only: title, path, and contributing Provider.
   await expect(page.getByText('Notes (4)')).toBeVisible()
   await expect(page.getByText('Notes/Index.md')).toHaveCount(2)

@@ -16,6 +16,7 @@ import UButton from '@nuxt/ui/components/Button.vue'
 import TaskNode from './TaskNode.vue'
 import {
   parseContentsStream,
+  providerDisplayName,
   type Category,
   type ContentsResult,
   type ContentsStream,
@@ -73,10 +74,7 @@ function providerLabel(id: string): string {
   if (state.value.phase !== 'ready') {
     return id
   }
-  const summary = state.value.stream.providers.find(
-    (provider) => provider.id === id,
-  )
-  return summary ? summary.displayName : id
+  return providerDisplayName(state.value.stream.providers, id)
 }
 
 const results = computed<ContentsResult[]>(() =>

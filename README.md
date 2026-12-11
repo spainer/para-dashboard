@@ -295,6 +295,42 @@ the dashboard can be verified three ways:
    pair: `{"type":"start","providers":[]}` then
    `{"type":"end","status":"success"}`.
 
+   The same independent read covers one entity's contents (issue #23):
+   selecting an entity reads all configured Providers fresh, without
+   fetching bodies — files arrive as download links:
+
+   ```bash
+   curl -i http://127.0.0.1:8000/api/v1/projects/travel
+   ```
+
+   Expect `200`, `content-type: application/x-ndjson`, and the same stream
+   shape: a start line with the same two Providers, one result line per
+   Provider carrying `files`, `notes`, `taskLists`, and `errors` for the
+   entity, and an end line:
+
+   ```text
+   {"type":"start","providers":[...]}
+   {"type":"provider","providerId":"alpha","status":"success","files":[{"title":"Travel Checklist","relativePath":"Files/Checklist.pdf","sizeBytes":53,"mimeType":"application/pdf","downloadUrl":"/api/v1/projects/travel/files/alpha/Files/Checklist.pdf"}],"notes":[...],"taskLists":[...],"errors":[]}
+   {"type":"provider","providerId":"beta","status":"success","files":[...],"notes":[...],"taskLists":[...],"errors":[]}
+   {"type":"end","status":"success"}
+   ```
+
+   Each result line carries its own `status` (`success`, `failed`, or
+   `absent`): a Provider that did not list the entity still reads it and
+   reports its absence with empty collections, and the end line summarizes
+   the whole read (`success`, `partial`, `failed`, or `absent`).
+
+   A download link then serves the file as an attachment:
+
+   ```bash
+   curl -i http://127.0.0.1:8000/api/v1/projects/travel/files/alpha/Files/Checklist.pdf
+   ```
+
+   Expect `200`, `content-type: application/pdf`,
+   `content-disposition: attachment; filename="sample-checklist.pdf"` (the
+   download's filename is independent of the item's relative path),
+   `content-length: 53`, and the 53 sample bytes as the body.
+
 2. **Relative same-origin read from the browse page** — open
    `http://localhost:5173/` in a browser. The page fetches
    `/api/v1/entities` relatively on mount, parses the stream, merges it by

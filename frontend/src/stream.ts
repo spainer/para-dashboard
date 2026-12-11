@@ -33,6 +33,15 @@ export interface ProviderSummary {
   sourceAppName?: string
 }
 
+/** The display name behind a Provider ID on a stream's start line; the ID
+ * itself when this stream does not name it. */
+export function providerDisplayName(
+  providers: ProviderSummary[],
+  id: string,
+): string {
+  return providers.find((provider) => provider.id === id)?.displayName ?? id
+}
+
 /** One entity as reported by one Provider. */
 export interface Entity {
   category: Category
@@ -233,14 +242,20 @@ function parseResult(value: unknown, line: number): ProviderResult {
 }
 
 /**
- * Parse the full stream text into typed lines. Blank lines are ignored;
- * every other line must be one of the three documented types, and a stream
- * must carry a start line and an end line.
+ * The skeleton both documented streams share: split into lines, skip blank
+ * lines, parse each line as JSON, and dispatch on ``type`` — at most one
+ * start line, any number of result lines in completion order, and at most
+ * one end line. The streams differ only in how a result line parses and
+ * which end statuses the contract documents for them.
  */
-export function parseEntityStream(text: string): EntityStream {
+function parseStreamLines<TStatus extends string, TResult>(
+  text: string,
+  endStatuses: readonly TStatus[],
+  parseResultLine: (object: Record<string, unknown>, line: number) => TResult,
+): { providers: ProviderSummary[]; results: TResult[]; endStatus: TStatus } {
   let providers: ProviderSummary[] | undefined
-  let end: { status: ListStatus } | undefined
-  const results: ProviderResult[] = []
+  let endStatus: TStatus | undefined
+  const results: TResult[] = []
 
   const lines = text.split('\n')
   for (let index = 0; index < lines.length; index += 1) {
@@ -263,19 +278,17 @@ export function parseEntityStream(text: string): EntityStream {
       }
       providers = parseStreamStart(object, line)
     } else if (type === 'provider') {
-      results.push(parseResult(object, line))
+      results.push(parseResultLine(object, line))
     } else if (type === 'end') {
-      if (end !== undefined) {
+      if (endStatus !== undefined) {
         fail(line, 'repeats the end line')
       }
-      end = {
-        status: asEnum(
-          requireField(object, 'status', line),
-          END_STATUSES,
-          'status',
-          line,
-        ),
-      }
+      endStatus = asEnum(
+        requireField(object, 'status', line),
+        endStatuses,
+        'status',
+        line,
+      )
     } else {
       fail(line, `has unknown line type ${JSON.stringify(type)}`)
     }
@@ -284,7 +297,7 @@ export function parseEntityStream(text: string): EntityStream {
   if (providers === undefined) {
     throw new StreamParseError('stream ended without a start line')
   }
-  if (end === undefined) {
+  if (endStatus === undefined) {
     // The contract treats a stream that ends without an end line as
     // interrupted: retain the results that arrived, and do not infer the
     // missing Providers' results or dashboard-wide absence. This slice
@@ -293,7 +306,21 @@ export function parseEntityStream(text: string): EntityStream {
     // partial results lands with #27.
     throw new StreamParseError('stream ended without an end line')
   }
-  return { providers, results, end }
+  return { providers, results, endStatus }
+}
+
+/**
+ * Parse the full stream text into typed lines. Blank lines are ignored;
+ * every other line must be one of the three documented types, and a stream
+ * must carry a start line and an end line.
+ */
+export function parseEntityStream(text: string): EntityStream {
+  const { providers, results, endStatus } = parseStreamLines(
+    text,
+    END_STATUSES,
+    parseResult,
+  )
+  return { providers, results, end: { status: endStatus } }
 }
 
 // --------------------------------------------------------------------------
@@ -565,56 +592,10 @@ function parseContentsResult(
  * ``absent`` — confirmed absence — which the list stream never carries.
  */
 export function parseContentsStream(text: string): ContentsStream {
-  let providers: ProviderSummary[] | undefined
-  let end: { status: ContentsStatus } | undefined
-  const results: ContentsResult[] = []
-
-  const lines = text.split('\n')
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = index + 1
-    const trimmed = lines[index].trim()
-    if (trimmed === '') {
-      continue
-    }
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(trimmed)
-    } catch {
-      fail(line, 'is not valid JSON')
-    }
-    const object = asObject(parsed, line)
-    const type = requireField(object, 'type', line)
-    if (type === 'start') {
-      if (providers !== undefined) {
-        fail(line, 'repeats the start line')
-      }
-      providers = parseStreamStart(object, line)
-    } else if (type === 'provider') {
-      results.push(parseContentsResult(object, line))
-    } else if (type === 'end') {
-      if (end !== undefined) {
-        fail(line, 'repeats the end line')
-      }
-      end = {
-        status: asEnum(
-          requireField(object, 'status', line),
-          CONTENTS_STATUSES,
-          'status',
-          line,
-        ),
-      }
-    } else {
-      fail(line, `has unknown line type ${JSON.stringify(type)}`)
-    }
-  }
-
-  if (providers === undefined) {
-    throw new StreamParseError('stream ended without a start line')
-  }
-  if (end === undefined) {
-    // As the list parser: an interrupted stream fails the whole read here;
-    // retaining partial results lands with #27.
-    throw new StreamParseError('stream ended without an end line')
-  }
-  return { providers, results, end }
+  const { providers, results, endStatus } = parseStreamLines(
+    text,
+    CONTENTS_STATUSES,
+    parseContentsResult,
+  )
+  return { providers, results, end: { status: endStatus } }
 }

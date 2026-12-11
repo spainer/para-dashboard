@@ -44,7 +44,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from dataclasses import dataclass
 from datetime import date, datetime
 from importlib.metadata import entry_points
-from typing import Literal
+from typing import Literal, TypeVar
 from urllib.parse import urlsplit
 
 from para_dashboard.provider import (
@@ -264,6 +264,20 @@ class FileOutcome:
 class _ContractViolation(Exception):
     """A Provider result violates the contract in a way that cannot be scoped
     to one entity, so the whole read fails as a contract error."""
+
+
+#: The result type of one guarded Provider read (the guarded-read helper).
+OutcomeT = TypeVar("OutcomeT")
+#: The item type of one validated collection (the keep/drop loop).
+ItemT = TypeVar("ItemT")
+
+
+@dataclass(frozen=True)
+class _ReadFailure:
+    """A guarded Provider read failed before producing a result; ``code`` is
+    the client-safe issue code the caller turns into its failed outcome."""
+
+    code: IssueCode
 
 
 def _as_collection(raw: object, description: str) -> list[object]:
@@ -560,6 +574,49 @@ class ProviderRuntime:
             return self._failed(provider.record.id, "provider_read_failed")
         return self._outcome_from_result(provider.record.id, result)
 
+    async def _read_guarded(
+        self,
+        provider: ProviderSelection,
+        operation: str,
+        attempt: Callable[[ActiveProvider], Awaitable[OutcomeT]],
+    ) -> OutcomeT | _ReadFailure:
+        """Run one Provider read under the per-Provider timeout.
+
+        Never raises: an unavailable Provider, a timeout, a contract
+        violation, or any other failure becomes ``_ReadFailure`` carrying
+        the client-safe code, which the caller turns into its own failed
+        outcome. ``operation`` names the read in the log lines.
+        """
+        if isinstance(provider, UnavailableProvider):
+            return _ReadFailure("provider_unavailable")
+        try:
+            async with asyncio.timeout(self._timeout_seconds):
+                return await attempt(provider)
+        except TimeoutError:
+            logger.warning(
+                "Provider '%s' %s timed out after %ss.",
+                provider.record.id,
+                operation,
+                self._timeout_seconds,
+            )
+            return _ReadFailure("provider_timeout")
+        except ProviderContractError as exc:
+            logger.warning(
+                "Provider '%s' %s reported a contract violation (%s).",
+                provider.record.id,
+                operation,
+                type(exc).__name__,
+            )
+            return _ReadFailure("provider_contract_error")
+        except Exception as exc:
+            logger.warning(
+                "Provider '%s' %s failed (%s).",
+                provider.record.id,
+                operation,
+                type(exc).__name__,
+            )
+            return _ReadFailure("provider_read_failed")
+
     async def read_entity(
         self, provider: ProviderSelection, entity: EntityKey
     ) -> ContentsOutcome:
@@ -572,32 +629,13 @@ class ProviderRuntime:
         everything else is validated by shape and rebuilt as canonical
         contract instances before it reaches the API.
         """
-        if isinstance(provider, UnavailableProvider):
-            return self._failed_contents(provider.record.id, "provider_unavailable")
-        try:
-            async with asyncio.timeout(self._timeout_seconds):
-                result = await provider.instance.read_entity(entity)
-        except TimeoutError:
-            logger.warning(
-                "Provider '%s' entity contents read timed out after %ss.",
-                provider.record.id,
-                self._timeout_seconds,
-            )
-            return self._failed_contents(provider.record.id, "provider_timeout")
-        except ProviderContractError as exc:
-            logger.warning(
-                "Provider '%s' entity contents read reported a contract violation (%s).",
-                provider.record.id,
-                type(exc).__name__,
-            )
-            return self._failed_contents(provider.record.id, "provider_contract_error")
-        except Exception as exc:
-            logger.warning(
-                "Provider '%s' entity contents read failed (%s).",
-                provider.record.id,
-                type(exc).__name__,
-            )
-            return self._failed_contents(provider.record.id, "provider_read_failed")
+        result = await self._read_guarded(
+            provider,
+            "entity contents read",
+            lambda active: active.instance.read_entity(entity),
+        )
+        if isinstance(result, _ReadFailure):
+            return self._failed_contents(provider.record.id, result.code)
         if result is None:
             return ContentsOutcome(provider_id=provider.record.id, status="absent")
         return self._contents_from_result(provider.record.id, result)
@@ -614,32 +652,13 @@ class ProviderRuntime:
         empty note. Anything that is neither ``str`` nor ``None`` is a
         contract error.
         """
-        if isinstance(provider, UnavailableProvider):
-            return self._failed_note(provider.record.id, "provider_unavailable")
-        try:
-            async with asyncio.timeout(self._timeout_seconds):
-                result = await provider.instance.read_note(entity, relative_path)
-        except TimeoutError:
-            logger.warning(
-                "Provider '%s' note body read timed out after %ss.",
-                provider.record.id,
-                self._timeout_seconds,
-            )
-            return self._failed_note(provider.record.id, "provider_timeout")
-        except ProviderContractError as exc:
-            logger.warning(
-                "Provider '%s' note body read reported a contract violation (%s).",
-                provider.record.id,
-                type(exc).__name__,
-            )
-            return self._failed_note(provider.record.id, "provider_contract_error")
-        except Exception as exc:
-            logger.warning(
-                "Provider '%s' note body read failed (%s).",
-                provider.record.id,
-                type(exc).__name__,
-            )
-            return self._failed_note(provider.record.id, "provider_read_failed")
+        result = await self._read_guarded(
+            provider,
+            "note body read",
+            lambda active: active.instance.read_note(entity, relative_path),
+        )
+        if isinstance(result, _ReadFailure):
+            return self._failed_note(provider.record.id, result.code)
         if result is None:
             return NoteOutcome(provider_id=provider.record.id, status="absent")
         if not isinstance(result, str):
@@ -663,33 +682,14 @@ class ProviderRuntime:
         it ends (normally, failed, or closed), and the outcome's
         ``terminate`` handle exits it idempotently for the API's cleanup.
         """
-        if isinstance(provider, UnavailableProvider):
-            return self._failed_file(provider.record.id, "provider_unavailable")
-        try:
-            async with asyncio.timeout(self._timeout_seconds):
-                context = provider.instance.open_file(entity, relative_path)
-                download = await context.__aenter__()
-        except TimeoutError:
-            logger.warning(
-                "Provider '%s' file open timed out after %ss.",
-                provider.record.id,
-                self._timeout_seconds,
-            )
-            return self._failed_file(provider.record.id, "provider_timeout")
-        except ProviderContractError as exc:
-            logger.warning(
-                "Provider '%s' file open reported a contract violation (%s).",
-                provider.record.id,
-                type(exc).__name__,
-            )
-            return self._failed_file(provider.record.id, "provider_contract_error")
-        except Exception as exc:
-            logger.warning(
-                "Provider '%s' file open failed (%s).",
-                provider.record.id,
-                type(exc).__name__,
-            )
-            return self._failed_file(provider.record.id, "provider_read_failed")
+        opened = await self._read_guarded(
+            provider,
+            "file open",
+            lambda active: self._enter_file(active, entity, relative_path),
+        )
+        if isinstance(opened, _ReadFailure):
+            return self._failed_file(provider.record.id, opened.code)
+        context, download = opened
         if download is None:
             await self._exit_file_context(context, provider.record.id)
             return FileOutcome(provider_id=provider.record.id, status="absent")
@@ -911,6 +911,15 @@ class ProviderRuntime:
             ),
         )
 
+    async def _enter_file(
+        self, provider: ActiveProvider, entity: EntityKey, relative_path: str
+    ) -> tuple[object, object]:
+        """Enter one Provider file context under the guarded read, returning
+        the context and its download (``None`` download confirms absence)."""
+        context = provider.instance.open_file(entity, relative_path)
+        download = await context.__aenter__()
+        return context, download
+
     async def _exit_file_context(self, context: object, provider_id: str) -> None:
         """Exit an opened file context once the dashboard owns it no more.
         A failing exit is logged and never changes an outcome (the contract:
@@ -1039,29 +1048,30 @@ class ProviderRuntime:
             )
         return files, notes, task_lists, errors
 
-    def _validate_files(self, raw: object) -> tuple[tuple[File, ...], bool]:
-        items = _as_collection(raw, "files")
-        kept: list[File] = []
+    @staticmethod
+    def _validated_items(
+        raw: object,
+        description: str,
+        validate: Callable[[object], ItemT | None],
+    ) -> tuple[tuple[ItemT, ...], bool]:
+        """Keep the items one validator accepts and drop the rest, reporting
+        whether anything was dropped (the contract: an invalid item is
+        dropped with a scoped error, never failing the whole read)."""
+        kept: list[ItemT] = []
         dropped = False
-        for item in items:
-            validated = self._validate_file(item)
+        for item in _as_collection(raw, description):
+            validated = validate(item)
             if validated is None:
                 dropped = True
             else:
                 kept.append(validated)
         return tuple(kept), dropped
 
+    def _validate_files(self, raw: object) -> tuple[tuple[File, ...], bool]:
+        return self._validated_items(raw, "files", self._validate_file)
+
     def _validate_notes(self, raw: object) -> tuple[tuple[Note, ...], bool]:
-        items = _as_collection(raw, "notes")
-        kept: list[Note] = []
-        dropped = False
-        for item in items:
-            validated = self._validate_note(item)
-            if validated is None:
-                dropped = True
-            else:
-                kept.append(validated)
-        return tuple(kept), dropped
+        return self._validated_items(raw, "notes", self._validate_note)
 
     def _validate_task_lists(
         self, raw: object

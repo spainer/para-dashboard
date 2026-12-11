@@ -716,6 +716,40 @@ describe('entity contents view', () => {
     expect(wrapper.text()).toContain('Files (1)')
   })
 
+  it('restores the selection after a Retry that follows a failed first load', async () => {
+    // A reload whose list read fails must not lose the hash selection:
+    // the Retry re-reads, and the successful load honors the hash again.
+    window.location.hash = '#/projects/travel'
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 500, text: async () => '' })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => LIST_STREAM,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => TRAVEL_CONTENTS,
+      })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(App)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Could not load entities')
+
+    const retry = wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Retry')
+    expect(retry).toBeDefined()
+    await retry!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('h2').text()).toBe('Travel')
+    expect(wrapper.text()).toContain('Files (1)')
+  })
+
   it('drops a hash the tree no longer enumerates', async () => {
     window.location.hash = '#/projects/gone'
     const fetchMock = stubRoutes({ '/api/v1/entities': LIST_STREAM })
