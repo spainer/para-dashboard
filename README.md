@@ -19,14 +19,14 @@ item reads report the owning Provider as unavailable, and undocumented
 
 ## Repository layout
 
-| Path        | Contents                                              |
-| ----------- | ----------------------------------------------------- |
-| `dev.sh`    | One-command dev launcher: both services, one action   |
-| `backend/`  | Litestar app, uv-managed, package `para_dashboard`    |
-| `frontend/` | Vue 3 + Nuxt UI + Vite app                            |
-| `providers/`| Independently packaged Provider plugins (sample)      |
-| `docs/`     | REST contract (`openapi.yaml`), agent and domain docs |
-| `.github/`  | CI push checks: pytest, Vitest, Playwright            |
+| Path         | Contents                                              |
+| ------------ | ----------------------------------------------------- |
+| `dev.sh`     | One-command dev launcher: both services, one action   |
+| `backend/`   | Litestar app, uv-managed, package `para_dashboard`    |
+| `frontend/`  | Vue 3 + Nuxt UI + Vite app                            |
+| `providers/` | Independently packaged Provider plugins (sample)      |
+| `docs/`      | REST contract (`openapi.yaml`), agent and domain docs |
+| `.github/`   | CI push checks: pytest, Vitest, Playwright            |
 
 ## Prerequisites
 
@@ -175,10 +175,10 @@ uv run pytest
 Providers are deployment configuration, read once at startup — restart the
 backend to apply changes. Two environment variables control it:
 
-| Variable                        | Meaning                                                        |
-| ------------------------------- | -------------------------------------------------------------- |
+| Variable                        | Meaning                                                                     |
+| ------------------------------- | --------------------------------------------------------------------------- |
 | `PARA_PROVIDERS`                | JSON list of Provider records. Unset: the dashboard runs with no Providers. |
-| `PARA_PROVIDER_TIMEOUT_SECONDS` | Per-Provider enumeration timeout in seconds; default `15`.     |
+| `PARA_PROVIDER_TIMEOUT_SECONDS` | Per-Provider enumeration timeout in seconds; default `15`.                  |
 
 Each record configures one Provider instance:
 
@@ -219,8 +219,8 @@ under the entry-point name `sample`, and serves deterministic data selected
 by its `variant` setting: `alpha` and `beta` are clean datasets whose
 normalized entity names overlap (`"Travel"`/`"travel"`,
 `"Gym Membership"`/`"gym  membership"`) so the browse UI has something to
-merge; `empty`, `collide`, `issue`, `slow`, `broken`, `blank-name`, and
-`bad-category` reproduce the timeout, collision, issue, and
+merge; `empty`, `collide`, `collide-mate`, `issue`, `slow`, `broken`,
+`blank-name`, and `bad-category` reproduce the timeout, collision, issue, and
 contract-violation behaviors in development and tests. It ships no Source App
 connection. Item reads (#23–#25) are not served and fail loudly.
 
@@ -339,10 +339,10 @@ the dashboard can be verified three ways:
 push and every `v*` tag push, against the commit being pushed, and fails the
 run when any check fails. Three jobs run in parallel:
 
-| Job        | Checks                                                                           |
-| ---------- | -------------------------------------------------------------------------------- |
-| `backend`  | `uv run pytest` in `backend/` — the HTTP-boundary API tests.                     |
-| `frontend` | `npm ci`, `npm run type-check`, and `npm run test` (Vitest) in `frontend/`.      |
+| Job        | Checks                                                                            |
+| ---------- | --------------------------------------------------------------------------------- |
+| `backend`  | `uv run pytest` in `backend/` — the HTTP-boundary API tests.                      |
+| `frontend` | `npm ci`, `npm run type-check`, and `npm run test` (Vitest) in `frontend/`.       |
 | `browser`  | `npm run test:e2e` — the Playwright Chromium browse suite against the live stack. |
 
 The checks need no production credentials: the backend tests are hermetic

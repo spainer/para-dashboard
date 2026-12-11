@@ -286,6 +286,12 @@ export function parseEntityStream(text: string): EntityStream {
     throw new StreamParseError('stream ended without a start line')
   }
   if (end === undefined) {
+    // The contract treats a stream that ends without an end line as
+    // interrupted: retain the results that arrived, and do not infer the
+    // missing Providers' results or dashboard-wide absence. This slice
+    // buffers the whole response before parsing (progressive rendering is
+    // #27), so an interrupted stream fails the whole read here; retaining
+    // partial results lands with #27.
     throw new StreamParseError('stream ended without an end line')
   }
   return { providers, results, end }

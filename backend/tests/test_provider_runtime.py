@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -381,8 +382,8 @@ def test_two_records_one_plugin_get_independent_instances(
     first, second = factory.instances
     assert first is not second
     selection = runtime.select(None)
-    assert selection[0].instance is first  # type: ignore[union-attr]
-    assert selection[1].instance is second  # type: ignore[union-attr]
+    assert selection[0].instance is first
+    assert selection[1].instance is second
 
 
 def test_missing_plugin_makes_only_that_provider_unavailable(
@@ -554,7 +555,7 @@ def test_successful_enumeration_normalizes_names_but_keeps_display_spelling(
         entities=(("projects", "Travel"), ("areas", "Gym   Membership"))
     )
     runtime = _single(monkeypatch, _FakeProvider(result))
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.provider_id == "alpha"
     assert outcome.status == "success"
@@ -569,7 +570,7 @@ def test_empty_enumeration_is_a_successful_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = _single(monkeypatch, _FakeProvider(EntityList()))
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.status == "success"
     assert outcome.entities == ()
@@ -579,7 +580,7 @@ def test_empty_enumeration_is_a_successful_read(
 def test_enumeration_never_reads_items(monkeypatch: pytest.MonkeyPatch) -> None:
     """The tripwire fakes fail any item read; a success proves none ran."""
     runtime = _single(monkeypatch, _FakeProvider(EntityList(entities=(("areas", "X"),))))
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
     assert outcome.status == "success"
 
 
@@ -590,7 +591,7 @@ def test_slow_provider_times_out_as_a_failure(monkeypatch: pytest.MonkeyPatch) -
         _FakeEntryPoint("sample", _RecordingFactory(build=lambda: _FakeProvider(delay_seconds=30))),
         timeout_seconds=0.05,
     )
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.status == "failed"
     assert outcome.entities == ()
@@ -610,8 +611,8 @@ def test_timeout_is_per_provider(monkeypatch: pytest.MonkeyPatch) -> None:
         timeout_seconds=0.05,
     )
     alpha, beta = runtime.select(None)
-    first = asyncio.run(runtime.list_entities(alpha))  # type: ignore[arg-type]
-    second = asyncio.run(runtime.list_entities(beta))  # type: ignore[arg-type]
+    first = asyncio.run(runtime.list_entities(alpha))
+    second = asyncio.run(runtime.list_entities(beta))
 
     assert first.status == "failed"
     assert first.errors[0].code == "provider_timeout"
@@ -625,7 +626,7 @@ def test_provider_contract_error_exception_fails_the_read(
     runtime = _single(
         monkeypatch, _FakeProvider(raises=ProviderContractError("ambiguous entity"))
     )
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.status == "failed"
     assert outcome.errors[0].code == "provider_contract_error"
@@ -633,17 +634,24 @@ def test_provider_contract_error_exception_fails_the_read(
 
 def test_other_exception_fails_the_read_without_leaking_its_text(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     runtime = _single(
         monkeypatch, _FakeProvider(raises=RuntimeError("api_key=abc123 is down"))
     )
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    with caplog.at_level(logging.WARNING):
+        outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.status == "failed"
     assert len(outcome.errors) == 1
     assert outcome.errors[0].code == "provider_read_failed"
     assert "abc123" not in outcome.errors[0].message
     assert outcome.errors[0].message != ""
+    # The log names the Provider and the failure class, never the exception
+    # text, which may embed settings or credentials.
+    assert "abc123" not in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "alpha" in caplog.text
 
 
 def test_unavailable_provider_reports_unavailable_without_an_instance(
@@ -653,7 +661,7 @@ def test_unavailable_provider_reports_unavailable_without_an_instance(
         monkeypatch, _records_json(_record(plugin="absent"))
     )
     (provider,) = runtime.select(None)
-    outcome = asyncio.run(runtime.list_entities(provider))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(provider))
 
     assert outcome.status == "failed"
     assert outcome.entities == ()
@@ -663,22 +671,28 @@ def test_unavailable_provider_reports_unavailable_without_an_instance(
 
 def test_activation_failure_text_never_reaches_outcomes(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def broken_factory(
         *, settings: Mapping[str, object], credentials: Mapping[str, object]
     ) -> Any:
         raise RuntimeError(f"token {credentials['token']} refused")
 
-    runtime = _activated(
-        monkeypatch,
-        _records_json(_record(credentials={"token": "sup3r-secret"})),
-        _FakeEntryPoint("sample", broken_factory),
-    )
-    (provider,) = runtime.select(None)
-    outcome = asyncio.run(runtime.list_entities(provider))  # type: ignore[arg-type]
+    with caplog.at_level(logging.WARNING):
+        runtime = _activated(
+            monkeypatch,
+            _records_json(_record(credentials={"token": "sup3r-secret"})),
+            _FakeEntryPoint("sample", broken_factory),
+        )
+        (provider,) = runtime.select(None)
+        outcome = asyncio.run(runtime.list_entities(provider))
 
     assert outcome.errors[0].code == "provider_unavailable"
     assert "sup3r-secret" not in outcome.errors[0].message
+    # The activation log names the Provider and the failure class, never
+    # the exception text, which embeds the configured credential.
+    assert "sup3r-secret" not in caplog.text
+    assert "RuntimeError" in caplog.text
 
 
 def test_colliding_reports_are_rejected_and_other_reports_survive(
@@ -693,7 +707,7 @@ def test_colliding_reports_are_rejected_and_other_reports_survive(
         )
     )
     runtime = _single(monkeypatch, _FakeProvider(result))
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.status == "partial"
     assert _outcome_entities(outcome) == [
@@ -712,7 +726,7 @@ def test_blank_normalized_name_fails_the_whole_read(
 ) -> None:
     """An entity the dashboard cannot address cannot be scoped to an error."""
     runtime = _single(monkeypatch, _FakeProvider(EntityList(entities=(("projects", "   "),))))
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.status == "failed"
     assert outcome.entities == ()
@@ -724,7 +738,7 @@ def test_unknown_category_fails_the_whole_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = _single(monkeypatch, _FakeProvider(EntityList(entities=(("misc", "Thing"),))))
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.status == "failed"
     assert outcome.errors[0].code == "provider_contract_error"
@@ -733,8 +747,8 @@ def test_unknown_category_fails_the_whole_read(
 def test_malformed_result_fails_the_whole_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runtime = _single(monkeypatch, _FakeProvider(result="not an EntityList"))  # type: ignore[arg-type]
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    runtime = _single(monkeypatch, _FakeProvider(result="not an EntityList"))
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.status == "failed"
     assert outcome.errors[0].code == "provider_contract_error"
@@ -748,7 +762,7 @@ def test_scoped_issue_keeps_the_entity_and_reports_a_safe_error(
         issues=(EntityIssue(entity=("areas", "Wellness"), kind="read_failed"),),
     )
     runtime = _single(monkeypatch, _FakeProvider(result))
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.status == "partial"
     assert _outcome_entities(outcome) == [
@@ -769,7 +783,7 @@ def test_contract_error_issue_uses_the_contract_error_code(
         issues=(EntityIssue(entity=("areas", "Wellness"), kind="contract_error"),),
     )
     runtime = _single(monkeypatch, _FakeProvider(result))
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.status == "partial"
     assert outcome.errors[0].code == "provider_contract_error"
@@ -780,7 +794,7 @@ def test_issue_without_any_usable_entity_is_a_failed_read(
 ) -> None:
     result = EntityList(issues=(EntityIssue(entity=("areas", "X"), kind="read_failed"),))
     runtime = _single(monkeypatch, _FakeProvider(result))
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.status == "failed"
     assert outcome.entities == ()
@@ -795,7 +809,7 @@ def test_issue_with_an_unaddressable_entity_fails_the_whole_read(
         issues=(EntityIssue(entity=("areas", "   "), kind="read_failed"),),
     )
     runtime = _single(monkeypatch, _FakeProvider(result))
-    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))  # type: ignore[arg-type]
+    outcome = asyncio.run(runtime.list_entities(runtime.select(None)[0]))
 
     assert outcome.status == "failed"
     assert outcome.errors[0].code == "provider_contract_error"

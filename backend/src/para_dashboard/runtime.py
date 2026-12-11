@@ -24,7 +24,9 @@ side of the Provider contract (issue #22, resolving wayfinder #2/#4/#5/#10):
   Provider may report at most one entity per normalized key — colliding
   reports are rejected together while other usable reports survive.
 - **Safety.** Failures become fixed, client-safe codes and messages;
-  exception text, settings, and credentials never leave the runtime.
+  exception text, settings, and credentials never leave the runtime — not
+  even in logs, which name the Provider and the failure class, and internal
+  contract-violation messages, which are built from fixed strings only.
 - **Cleanup.** Initialized instances are closed (``aclose()``) at shutdown.
 """
 
@@ -223,7 +225,7 @@ def parse_provider_records(raw: str | None) -> tuple[ProviderRecord, ...]:
         provider_id = str(values["id"])
         if provider_id in seen_ids:
             raise ProviderConfigError(
-                f"{PROVIDERS_ENV_VAR} record {index} repeats Provider ID '{provider_id}'."
+                f"{PROVIDERS_ENV_VAR} record {index} repeats a Provider ID."
             )
         seen_ids.add(provider_id)
         records.append(
@@ -297,7 +299,9 @@ class ProviderRuntime:
             ]
         except Exception as exc:  # pragma: no cover - entry-point discovery itself failing
             logger.warning(
-                "Provider '%s': plugin discovery failed: %r", record.id, exc
+                "Provider '%s': plugin discovery failed (%s).",
+                record.id,
+                type(exc).__name__,
             )
             return UnavailableProvider(record=record, reason="plugin discovery failed")
         if not matches:
@@ -324,7 +328,11 @@ class ProviderRuntime:
                     record=record, reason="instance reports no capabilities"
                 )
         except Exception as exc:
-            logger.warning("Provider '%s' failed to activate: %r", record.id, exc)
+            logger.warning(
+                "Provider '%s' failed to activate (%s).",
+                record.id,
+                type(exc).__name__,
+            )
             return UnavailableProvider(
                 record=record, reason="plugin loading or factory failed"
             )
@@ -375,14 +383,16 @@ class ProviderRuntime:
             return self._failed(provider.record.id, "provider_timeout")
         except ProviderContractError as exc:
             logger.warning(
-                "Provider '%s' reported a contract violation: %r",
+                "Provider '%s' reported a contract violation (%s).",
                 provider.record.id,
-                exc,
+                type(exc).__name__,
             )
             return self._failed(provider.record.id, "provider_contract_error")
         except Exception as exc:
             logger.warning(
-                "Provider '%s' enumeration failed: %r", provider.record.id, exc
+                "Provider '%s' enumeration failed (%s).",
+                provider.record.id,
+                type(exc).__name__,
             )
             return self._failed(provider.record.id, "provider_read_failed")
         return self._outcome_from_result(provider.record.id, result)
@@ -396,9 +406,9 @@ class ProviderRuntime:
                     await provider.instance.aclose()
                 except Exception as exc:
                     logger.warning(
-                        "Provider '%s' failed to close cleanly: %r",
+                        "Provider '%s' failed to close cleanly (%s).",
                         provider.record.id,
-                        exc,
+                        type(exc).__name__,
                     )
 
     def _failed(self, provider_id: str, code: IssueCode) -> EntityListOutcome:
@@ -469,7 +479,7 @@ class ProviderRuntime:
                         ListError(
                             code="provider_contract_error",
                             message=_SAFE_MESSAGES["provider_contract_error"],
-                            entity=(category, normalized),  # type: ignore[type-arg]
+                            entity=(category, normalized),
                         )
                     )
                 continue
@@ -489,12 +499,12 @@ class ProviderRuntime:
             elif kind == "contract_error":
                 code = "provider_contract_error"
             else:
-                raise _ContractViolation(f"unknown issue kind {kind!r}")
+                raise _ContractViolation("an entity issue reports an unknown kind")
             errors.append(
                 ListError(
                     code=code,
                     message=_SAFE_MESSAGES[code],
-                    entity=(category, normalized),  # type: ignore[type-arg]
+                    entity=(category, normalized),
                 )
             )
         return entities, errors
@@ -503,27 +513,27 @@ class ProviderRuntime:
         """One reported entity as ``(category, display name, normalized
         name)``; anything unrepresentable is a contract violation."""
         try:
-            category, name = entity  # type: ignore[misc]
+            category, name = entity
         except (TypeError, ValueError):
-            raise _ContractViolation(f"entity {entity!r} is not a (category, name) pair") from None
+            raise _ContractViolation("an entity is not a (category, name) pair") from None
         if not isinstance(category, str) or category not in _CATEGORIES:
-            raise _ContractViolation(f"entity has unknown category {category!r}")
+            raise _ContractViolation("an entity has an unknown category")
         if not isinstance(name, str):
             raise _ContractViolation("entity name is not a string")
         normalized = normalize_entity_name(name)
         if normalized == "":
             raise _ContractViolation("entity name normalizes to the empty string")
-        return category, name, normalized  # type: ignore[return-value]
+        return category, name, normalized
 
     def _validate_issue_entity(self, entity: object) -> tuple[Category, str]:
         """The address of a scoped issue as ``(category, normalized name)``;
         an issue the dashboard cannot address fails the whole read."""
         try:
-            category, name = entity  # type: ignore[misc]
+            category, name = entity
         except (TypeError, ValueError):
-            raise _ContractViolation(f"issue entity {entity!r} is not a (category, name) pair") from None
+            raise _ContractViolation("an issue entity is not a (category, name) pair") from None
         if not isinstance(category, str) or category not in _CATEGORIES:
-            raise _ContractViolation(f"issue entity has unknown category {category!r}")
+            raise _ContractViolation("an issue entity has an unknown category")
         if not isinstance(name, str):
             raise _ContractViolation("issue entity name is not a string")
         normalized = normalize_entity_name(name)
@@ -531,4 +541,4 @@ class ProviderRuntime:
             raise _ContractViolation(
                 "issue entity name normalizes to the empty string"
             )
-        return category, normalized  # type: ignore[return-value]
+        return category, normalized

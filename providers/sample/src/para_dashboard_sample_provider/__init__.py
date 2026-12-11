@@ -16,6 +16,8 @@ in development and tests:
 - ``empty``: a successful enumeration with no entities.
 - ``collide``: two reports collide on one normalized key — both are rejected
   while the other reports survive.
+- ``collide-mate``: reports ``collide``'s colliding key cleanly, so a test
+  can show one Provider's collision does not hide another's match.
 - ``issue``: one entity-level read failure alongside usable entities.
 - ``slow``: enumerates only after a long wait, to exercise read timeouts.
 - ``broken``: the factory itself fails, to exercise activation isolation.
@@ -82,6 +84,12 @@ _COLLIDE: tuple[tuple[str, str], ...] = (
     ("resources", "Twin"),  # a different category: not a collision
 )
 
+# The one key "collide" collides on, reported cleanly: a Provider whose
+# match must survive another Provider's collision on the same key.
+_COLLIDE_MATE: tuple[tuple[str, str], ...] = (
+    ("projects", "Twin"),
+)
+
 _ISSUE: tuple[tuple[str, str], ...] = (
     ("areas", "Wellness"),
     ("areas", "Budget"),
@@ -99,6 +107,7 @@ _VARIANT_DATA: dict[str, tuple[tuple[tuple[str, str], ...], tuple[EntityIssue, .
     "beta": (_BETA, ()),
     "empty": ((), ()),
     "collide": (_COLLIDE, ()),
+    "collide-mate": (_COLLIDE_MATE, ()),
     "issue": (_ISSUE, _ISSUE_ISSUES),
     "slow": (_ALPHA, ()),
     "blank-name": (_BLANK_NAME, ()),

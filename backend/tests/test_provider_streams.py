@@ -14,7 +14,9 @@ covered in ``test_v1_api.py`` and must stay green.
 from __future__ import annotations
 
 import json
+import logging
 import re
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -24,7 +26,7 @@ from litestar.testing import TestClient
 from ndjson import ndjson_lines
 from para_dashboard.api.references import decode_segment, encode_segment
 from para_dashboard.app import create_app
-from para_dashboard.runtime import ProviderConfigError
+from para_dashboard.runtime import ActiveProvider, ProviderConfigError
 
 
 # --------------------------------------------------------------------------
@@ -87,6 +89,35 @@ def _problem(client: TestClient, url: str) -> dict[str, Any]:
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["content-type"].startswith("application/problem+json")
     return response.json()
+
+
+class _RecordCollector(logging.Handler):
+    """Collect formatted messages from the runtime logger directly.
+
+    Litestar replaces the root logger's handlers when the app is created,
+    which evicts pytest's caplog handler; a handler on the runtime logger
+    itself captures the records regardless (the logger keeps no handlers of
+    its own and propagates, so only root-level capture is disrupted).
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@pytest.fixture
+def runtime_logs() -> Iterator[_RecordCollector]:
+    """Attach a collector to the runtime logger for the duration of a test."""
+    logger = logging.getLogger("para_dashboard.runtime")
+    collector = _RecordCollector()
+    logger.addHandler(collector)
+    try:
+        yield collector
+    finally:
+        logger.removeHandler(collector)
 
 
 # --------------------------------------------------------------------------
@@ -246,9 +277,12 @@ def test_broken_activation_is_isolated_from_healthy_providers(
 
 def test_activation_failure_never_leaks_settings_or_credentials(
     monkeypatch: pytest.MonkeyPatch,
+    runtime_logs: Iterator[_RecordCollector],
 ) -> None:
     """The sample's broken factory embeds its settings and credentials in its
-    exception; neither may reach the client."""
+    exception; neither may reach the client — nor the logs (AC1 safe
+    credentials; docs/provider-interface.md: the dashboard "does not expose
+    exception text, settings, or credentials")."""
     app = _app(
         monkeypatch,
         _record(
@@ -264,6 +298,16 @@ def test_activation_failure_never_leaks_settings_or_credentials(
     assert response.status_code == 200
     assert "sup3r-secret" not in response.text
     assert "key-abc123" not in response.text
+    assert not any(
+        "sup3r-secret" in message or "key-abc123" in message
+        for message in runtime_logs.messages
+    )
+    # The log stays diagnostically useful: the Provider ID and the failure
+    # class, never the exception text.
+    assert any(
+        "broken" in message and "RuntimeError" in message
+        for message in runtime_logs.messages
+    )
     lines = ndjson_lines(response.text)
     assert _result(lines, "broken")["errors"][0]["code"] == "provider_unavailable"
 
@@ -314,6 +358,34 @@ def test_colliding_reports_are_rejected_with_a_scoped_error(
     (error,) = result["errors"]
     assert error["code"] == "provider_contract_error"
     assert error["entity"] == {"category": "projects", "entityRef": "twin"}
+    assert lines[-1] == {"type": "end", "status": "partial"}
+
+
+def test_a_colliding_provider_does_not_hide_another_providers_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A same-Provider collision rejects both of the colliding Provider's
+    reports while another Provider's clean match on the same normalized key
+    survives (#17: "retaining unrelated reports and matching contributions
+    from other Providers")."""
+    app = _app(
+        monkeypatch,
+        _record("collider", variant="collide"),
+        _record("mate", variant="collide-mate"),
+    )
+    with TestClient(app) as client:
+        lines = _stream(client, "/api/v1/entities")
+
+    collider = _result(lines, "collider")
+    assert collider["status"] == "partial"
+    assert [
+        (entity["category"], entity["entityRef"]) for entity in collider["entities"]
+    ] == [("projects", "solo"), ("resources", "twin")]
+    mate = _result(lines, "mate")
+    assert mate["status"] == "success"
+    assert [
+        (entity["category"], entity["entityRef"]) for entity in mate["entities"]
+    ] == [("projects", "twin")]
     assert lines[-1] == {"type": "end", "status": "partial"}
 
 
@@ -631,3 +703,29 @@ def test_unset_configuration_still_builds_the_app(
         {"type": "start", "providers": []},
         {"type": "end", "status": "success"},
     ]
+
+
+# --------------------------------------------------------------------------
+# App lifecycle: shutdown closes the active instances.
+# --------------------------------------------------------------------------
+
+def test_app_shutdown_closes_active_provider_instances(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """create_app wires the runtime into the app lifecycle (AC1): every
+    active instance is open while the app serves and closed when it shuts
+    down, at the app boundary rather than the runtime's own seam."""
+    app = _app(monkeypatch, _record("alpha"))
+    with TestClient(app) as client:
+        lines = _stream(client, "/api/v1/entities")
+        assert lines[-1] == {"type": "end", "status": "success"}
+        selection = app.state["provider_runtime"].select(None)
+        (active,) = [
+            provider
+            for provider in selection
+            if isinstance(provider, ActiveProvider)
+        ]
+        assert active.record.id == "alpha"
+        assert active.instance.closed is False
+
+    assert active.instance.closed is True
