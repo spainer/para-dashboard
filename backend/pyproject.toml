@@ -6,6 +6,11 @@ requires-python = ">=3.12"
 dependencies = [
     "litestar>=2.25.0",
     "uvicorn>=0.56.0",
+    # The bundled File provider plugin (providers/file): an independent
+    # distribution registered in the para_dashboard.providers entry-point
+    # group, installed with the dashboard so deployments get folder-backed
+    # file downloads out of the box.
+    "para-dashboard-file-provider",
 ]
 
 [build-system]
@@ -32,4 +37,5 @@ dev = [
 ]
 
 [tool.uv.sources]
+para-dashboard-file-provider = { path = "../providers/file", editable = true }
 para-dashboard-sample-provider = { path = "../providers/sample", editable = true }

@@ -430,6 +430,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "litestar" },
+    { name = "para-dashboard-file-provider" },
     { name = "uvicorn" },
 ]
 
@@ -445,6 +446,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "litestar", specifier = ">=2.25.0" },
+    { name = "para-dashboard-file-provider", editable = "../providers/file" },
     { name = "uvicorn", specifier = ">=0.56.0" },
 ]
 
@@ -456,6 +458,11 @@ dev = [
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pyyaml", specifier = ">=6.0" },
 ]
+
+[[package]]
+name = "para-dashboard-file-provider"
+version = "0.1.0"
+source = { editable = "../providers/file" }
 
 [[package]]
 name = "para-dashboard-sample-provider"
