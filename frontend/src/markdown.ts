@@ -23,6 +23,10 @@
  * char, or same ordered delimiter) continue one list at any indent of
  * 0--3 spaces; changing the char starts a new list; a thematic break
  * line is never a list item.
+ *
+ * Hand-rolled on purpose: see
+ * docs/adr/0002-hand-rolled-markdown-parser.md — evaluate replacing
+ * this parser with a library before extending its scope.
  */
 
 export type InlineNode =
