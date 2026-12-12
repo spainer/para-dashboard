@@ -701,6 +701,64 @@ def test_reads_fail_when_the_root_disappears(para_root: Path) -> None:
         asyncio.run(instance.read_entity(("projects", "travel")))
 
 
+def test_ambiguous_entity_lookup_fails_the_read(para_root: Path) -> None:
+    """A category holding two spellings that normalize onto one key makes a
+    direct lookup ambiguous: the contract requires raising its
+    ProviderContractError instead of silently resolving to one directory. The
+    plugin cannot import the dashboard's class (independent distribution), so
+    it mirrors the declaration; the test pins the raised type by name."""
+    _write(_entity(para_root, "Projects", "Travel") / "upper.txt")
+    _write(_entity(para_root, "Projects", "travel") / "lower.txt")
+    runtime = _activated_runtime(para_root)
+    instance = _active(runtime).instance
+
+    with pytest.raises(Exception) as excinfo:
+        asyncio.run(instance.read_entity(("projects", "Travel")))
+    assert type(excinfo.value).__name__ == "ProviderContractError"
+
+    # The download fails the same way — it must not confirm absence for a
+    # file that exists in the sibling directory.
+    with pytest.raises(Exception) as excinfo:
+        context = instance.open_file(("projects", "Travel"), "lower.txt")
+        asyncio.run(context.__aenter__())
+    assert type(excinfo.value).__name__ == "ProviderContractError"
+
+
+def test_two_records_over_one_root_operate_independently(para_root: Path) -> None:
+    """Issue #15 documents separate Provider records that may point at the
+    same read-only mount: two File records over one root each enumerate and
+    serve the same tree without interfering (the plugin holds no state shared
+    between instances)."""
+    _write(_entity(para_root, "Projects", "Travel") / "plan.md", b"the plan\n")
+    records = parse_provider_records(
+        json.dumps([_record("files-a", para_root), _record("files-b", para_root)])
+    )
+    runtime = ProviderRuntime(records, timeout_seconds=15.0)
+    asyncio.run(runtime.activate())
+
+    async def collect_reports() -> list[tuple[tuple[tuple[str, str], ...], bytes]]:
+        reports = []
+        for provider in runtime.select(None):
+            assert isinstance(provider, ActiveProvider)
+            listing = await provider.instance.list_entities()
+            context = provider.instance.open_file(("projects", "travel"), "plan.md")
+            download = await context.__aenter__()
+            assert download is not None
+            data = bytearray()
+            async for chunk in download.chunks:
+                data += chunk
+            await context.__aexit__(None, None, None)
+            reports.append((listing.entities, bytes(data)))
+        return reports
+
+    reports = asyncio.run(collect_reports())
+    assert len(reports) == 2
+    (first_entities, first_payload), (second_entities, second_payload) = reports
+    assert first_entities == second_entities
+    assert ("projects", "Travel") in first_entities
+    assert first_payload == second_payload == b"the plan\n"
+
+
 # --------------------------------------------------------------------------
 # Scoped permission failures under an unprivileged process.
 # --------------------------------------------------------------------------
@@ -868,5 +926,26 @@ def test_unreadable_file_is_listed_but_fails_its_open(
     assert report["contents"]["files"] == ["locked.txt", "open.txt"]
     assert report["opens"]["locked.txt"]["status"] == "failed"
     assert report["opens"]["locked.txt"]["codes"] == ["provider_read_failed"]
+    assert report["opens"]["open.txt"]["status"] == "success"
+    assert report["opens"]["open.txt"]["bytes"] == b"readable bytes\n".hex()
+
+
+def test_fifo_at_a_listed_style_path_fails_the_open(
+    unprivileged_base: Path,
+) -> None:
+    """A FIFO planted at a listed-style path is not a regular file: its open
+    fails the read instead of confirming absence. The open is non-blocking, so
+    a writer-less FIFO cannot wedge the worker thread (a blocking open would
+    hang the process); the readable sibling still serves its bytes."""
+    alpha = unprivileged_base / "Projects" / "alpha"
+    _write(alpha / "open.txt", b"readable bytes\n")
+    pipe = alpha / "pipe.bin"
+    os.mkfifo(pipe)
+    os.chmod(pipe, 0o644)  # the unprivileged probe must be able to open it
+
+    report = _run_probe(unprivileged_base, "pipe.bin", "open.txt")
+
+    assert report["opens"]["pipe.bin"]["status"] == "failed"
+    assert report["opens"]["pipe.bin"]["codes"] == ["provider_read_failed"]
     assert report["opens"]["open.txt"]["status"] == "success"
     assert report["opens"]["open.txt"]["bytes"] == b"readable bytes\n".hex()

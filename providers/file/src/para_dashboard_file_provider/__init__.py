@@ -119,6 +119,10 @@ class FileDownload:
     size_bytes: int | None = None
 
 
+class ProviderContractError(Exception):
+    """The Provider cannot return an unambiguous, valid result."""
+
+
 _WHITESPACE_RUN = re.compile(r"\s+")
 
 
@@ -147,7 +151,14 @@ _CATEGORY_FOLDERS: dict[str, str] = {
 _READ_BLOCK_SIZE = 64 * 1024
 
 _O_DIRECTORY = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-_O_FILE = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+# O_NONBLOCK keeps a FIFO substituted at the final path from blocking the
+# worker thread before the regular-file check can reject it; it has no effect
+# on regular files, whose reads never block.
+_O_FILE = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
 
 
 def _ensure_root(root: str) -> None:
@@ -178,15 +189,23 @@ def _category_dir(root: str, category: str) -> str | None:
 def _resolve_entity_dir(category_path: str, name: str) -> str | None:
     """The real entity directory inside one category folder whose name
     normalizes onto ``name`` (the item routes pass the normalized name), or
-    ``None`` when the entity does not exist. The first match in directory
-    order wins; symlinks are never entities."""
+    ``None`` when the entity does not exist. Symlinks are never entities.
+    Two directories normalizing onto one key make the lookup ambiguous: the
+    contract requires raising ``ProviderContractError`` rather than silently
+    picking one (docs/provider-interface.md)."""
     normalized = normalize_entity_name(name)
+    matches: list[str] = []
     for entry in sorted(os.scandir(category_path), key=lambda item: item.name):
         if entry.is_dir(follow_symlinks=False) and normalize_entity_name(
             entry.name
         ) == normalized:
-            return entry.path
-    return None
+            matches.append(entry.path)
+    if len(matches) > 1:
+        raise ProviderContractError(
+            f"file provider: {len(matches)} directories in '{category_path}' "
+            f"normalize onto the entity name '{name}'; the lookup is ambiguous"
+        )
+    return matches[0] if matches else None
 
 
 def _validate_relative_path(relative_path: str) -> list[str]:
