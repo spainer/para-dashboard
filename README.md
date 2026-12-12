@@ -7,26 +7,29 @@ API; the frontend is a [Vue 3](https://vuejs.org) app built with
 [`GLOSSARY.md`](GLOSSARY.md) for the domain vocabulary and
 [`docs/openapi.yaml`](docs/openapi.yaml) for the v1 REST contract.
 
-The current milestone (issue #22) implements the Provider runtime and entity
-browsing: `GET /api/v1/entities` streams one result per configured Provider,
-and the page renders the merged result as a collapsible PARA category tree.
-Providers are deployment configuration (`PARA_PROVIDERS`, read at startup);
-with it unset the dashboard legitimately streams a start line with no
-Providers and an end line with `success`. Entity contents, downloads, notes,
-and tasks are later slices (#23–#25): contents reads end `absent` for now,
-item reads report the owning Provider as unavailable, and undocumented
-`/api/v1` paths return the documented `route_not_found` problem 404.
+The dashboard implements the Provider runtime, entity browsing, and entity
+contents: `GET /api/v1/entities` streams one result per configured Provider
+and the page renders the merged result as a collapsible PARA category tree;
+selecting an entity streams its contents — files as download links, notes as
+metadata, task lists as trees — and file downloads stream exact bytes as
+attachments. Providers are deployment configuration (`PARA_PROVIDERS`, read
+at startup); with it unset the dashboard legitimately streams a start line
+with no Providers and an end line with `success`. The bundled File provider
+plugin (issue #24) serves regular files from a PARA folder tree;
+folder-backed Markdown notes (#25) and hierarchical tasks (#26) are the next
+slices. Undocumented `/api/v1` paths return the documented `route_not_found`
+problem 404.
 
 ## Repository layout
 
-| Path         | Contents                                              |
-| ------------ | ----------------------------------------------------- |
-| `dev.sh`     | One-command dev launcher: both services, one action   |
-| `backend/`   | Litestar app, uv-managed, package `para_dashboard`    |
-| `frontend/`  | Vue 3 + Nuxt UI + Vite app                            |
-| `providers/` | Independently packaged Provider plugins (sample)      |
-| `docs/`      | REST contract (`openapi.yaml`), agent and domain docs |
-| `.github/`   | CI push checks: pytest, Vitest, Playwright            |
+| Path         | Contents                                               |
+| ------------ | ------------------------------------------------------ |
+| `dev.sh`     | One-command dev launcher: both services, one action    |
+| `backend/`   | Litestar app, uv-managed, package `para_dashboard`     |
+| `frontend/`  | Vue 3 + Nuxt UI + Vite app                             |
+| `providers/` | Independently packaged Provider plugins (sample, file) |
+| `docs/`      | REST contract (`openapi.yaml`), agent and domain docs  |
+| `.github/`   | CI push checks: pytest, Vitest, Playwright             |
 
 ## Prerequisites
 
@@ -222,10 +225,77 @@ normalized entity names overlap (`"Travel"`/`"travel"`,
 merge; `empty`, `collide`, `collide-mate`, `issue`, `slow`, `broken`,
 `blank-name`, and `bad-category` reproduce the timeout, collision, issue, and
 contract-violation behaviors in development and tests. It ships no Source App
-connection. Item reads (#23–#25) are not served and fail loudly.
+connection; item reads serve the same deterministic data over the contents,
+note-body, and file-download routes.
 
 `./dev.sh` and the Playwright suite default to two sample records (alpha and
 beta); a deployment overrides `PARA_PROVIDERS` with its own.
+
+### File provider plugin
+
+`providers/file` is the bundled File provider plugin (issue #24): the same
+independently packaged plugin shape as the sample, registered under the
+entry-point name `file`, but installed as a main backend dependency, so
+folder-backed file downloads are one `PARA_PROVIDERS` record away. It serves
+the regular files of a PARA folder tree: the entities are the immediate child
+directories of the four exact PARA category folders (`Projects`, `Areas`,
+`Resources`, `Archives`) under its root — including explicitly empty ones —
+and every regular file below an entity is listed at its entity-relative path,
+recursively, regardless of extension. Symlinks below the root are ignored
+everywhere, including links that point inside the root; a download streams
+the file's exact bytes as an attachment, and the open re-enforces containment
+and the no-symlink rule, so an entry substituted after listing fails the
+download instead of escaping the tree.
+
+The plugin needs no credentials; `root` is its only setting — an absolute
+path to a real directory:
+
+```json
+[
+  {
+    "id": "files",
+    "displayName": "Files",
+    "plugin": "file",
+    "settings": { "root": "/srv/para" }
+  }
+]
+```
+
+The documented deployment mounts the PARA tree read-only into the backend —
+a bind mount with the `ro` flag keeps every plugin code path from writing to
+the source. A deployment that keeps several trees registers one record per
+mount:
+
+```json
+[
+  {
+    "id": "work",
+    "displayName": "Work Files",
+    "plugin": "file",
+    "settings": { "root": "/mnt/work/para" }
+  },
+  {
+    "id": "personal",
+    "displayName": "Personal Files",
+    "plugin": "file",
+    "settings": { "root": "/mnt/personal/para" }
+  }
+]
+```
+
+Layout and failure rules:
+
+- Only immediate child directories of a category folder are entities; files
+  directly under the root or a category folder are not.
+- A missing root, a root that is not a real directory, or a category path
+  that exists but is not a directory fails the whole read; a missing category
+  folder simply contributes no entities.
+- Within an entity, a nested directory that cannot be read keeps its readable
+  siblings alive behind one files-section error; opening an unreadable file
+  fails the read, and a file removed after listing confirms absence (404)
+  rather than failing.
+- The plugin declares the `files` capability only: folder-backed Markdown
+  notes (#25) and hierarchical tasks (#26) belong to other providers.
 
 ## Frontend: install and start
 
