@@ -355,6 +355,25 @@ describe('markdown inline nodes', () => {
       kind: 'paragraph',
       inline: [{ kind: 'text', text: '`oops' }],
     })
+    // A span closes only at a run of exactly the same length; a shorter
+    // or longer run inside stays literal (CommonMark).
+    expect(parseOne('`a``b`')).toMatchObject({
+      kind: 'paragraph',
+      inline: [{ kind: 'code', text: 'a``b' }],
+    })
+    expect(parseOne('``a`b``')).toMatchObject({
+      kind: 'paragraph',
+      inline: [{ kind: 'code', text: 'a`b' }],
+    })
+    expect(parseOne('``a```b``')).toMatchObject({
+      kind: 'paragraph',
+      inline: [{ kind: 'code', text: 'a```b' }],
+    })
+    // With no closer of the same length, every backtick stays literal.
+    expect(parseOne('`a``')).toMatchObject({
+      kind: 'paragraph',
+      inline: [{ kind: 'text', text: '`a``' }],
+    })
   })
 
   it('parses links only for http, https, and mailto destinations', () => {

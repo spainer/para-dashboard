@@ -292,7 +292,9 @@ Layout and failure rules:
   directly under the root or a category folder are not.
 - A missing root, a root that is not a real directory, or a category path
   that exists but is not a directory fails the whole read; a missing category
-  folder simply contributes no entities.
+  folder simply contributes no entities. An unreadable category folder fails
+  the whole read too: the contract's issues are entity-scoped, so an
+  enumeration failure has no narrower scope to report at.
 - Within an entity, a nested directory that cannot be read keeps its readable
   siblings alive behind one files-section error; opening an unreadable file
   fails the read, and a file removed after listing confirms absence (404)
@@ -335,6 +337,32 @@ path to a real directory:
 ]
 ```
 
+The documented deployment mounts the PARA tree read-only into the backend —
+a bind mount with the `ro` flag, as the File provider section documents. The
+same mount can serve both folder plugins, one record each, pointed at the
+same path:
+
+```json
+[
+  {
+    "id": "files",
+    "displayName": "Files",
+    "plugin": "file",
+    "settings": { "root": "/srv/para" }
+  },
+  {
+    "id": "notes",
+    "displayName": "Notes",
+    "plugin": "markdown",
+    "settings": { "root": "/srv/para" }
+  }
+]
+```
+
+The two plugins are opt-in independently — with no record, a plugin scans
+nothing — and with a shared root the same Markdown file can appear in both
+Files and Notes; the two Providers operate independently.
+
 A note body is the file's unrendered UTF-8 source, served exactly: no
 re-encoding, no substitution. The frontend renders it read-only — headings,
 lists with disabled task checkboxes, fenced and indented code, blockquotes,
@@ -347,7 +375,9 @@ Layout and failure rules:
   directly under the root or a category folder are not.
 - A missing root, a root that is not a real directory, or a category path
   that exists but is not a directory fails the whole read; a missing category
-  folder simply contributes no entities.
+  folder simply contributes no entities. An unreadable category folder fails
+  the whole read too: the contract's issues are entity-scoped, so an
+  enumeration failure has no narrower scope to report at.
 - Within an entity, a nested directory that cannot be read keeps its
   readable notes alive behind one notes-section error; opening an
   unreadable note — including one whose bytes are not valid UTF-8 — fails

@@ -13,6 +13,7 @@ import {
   type EntityStream,
 } from './stream'
 import { mergeEntities, type CategoryBranch, type MergedEntity } from './merge'
+import { problemMessage } from './problem'
 
 type LoadState =
   | { phase: 'loading' }
@@ -152,7 +153,7 @@ async function load(): Promise<void> {
     const response = await fetch('/api/v1/entities')
     const text = await response.text()
     if (!response.ok) {
-      throw new Error(`Request failed with HTTP ${response.status}.`)
+      throw new Error(problemMessage(text, response.status))
     }
     const stream = parseEntityStream(text)
     state.value = {

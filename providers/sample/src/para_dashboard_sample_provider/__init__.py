@@ -215,8 +215,16 @@ def _entity_contents(name: str) -> EntityContents:
             ),
         ),
         notes=(
-            Note(title=f"{name} Index", relative_path=_NOTE_INDEX_PATH),
-            Note(title=f"{name} Empty", relative_path=_NOTE_EMPTY_PATH),
+            Note(
+                title=f"{name} Index",
+                relative_path=_NOTE_INDEX_PATH,
+                source_url="sample://notes/index",
+            ),
+            Note(
+                title=f"{name} Empty",
+                relative_path=_NOTE_EMPTY_PATH,
+                source_url="sample://notes/empty",
+            ),
         ),
         task_lists=(
             TaskList(

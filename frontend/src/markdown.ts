@@ -64,6 +64,7 @@ const FENCE = /^([ \t]*)(`{3,}|~{3,})(.*)$/
 const BLOCKQUOTE = /^([ \t]*)>[ \t]?(.*)$/
 const RULE =
   /^([ \t]*)(?:\*[ \t]*){3,}$|^([ \t]*)(?:-[ \t]*){3,}$|^([ \t]*)(?:_[ \t]*){3,}$/
+const ATX = /^([ \t]*)(#{1,6})(.*)$/
 const SETEXT_H1 = /^[ \t]*=+[ \t]*$/
 const SETEXT_H2 = /^[ \t]*-+[ \t]*$/
 const INDENTED_CODE = /^ {4,}/
@@ -147,7 +148,6 @@ function parseListAt(
   lines: string[],
   start: number,
   kind: ListKind,
-  parseBlocks: (lines: string[]) => MarkdownBlock[],
 ): { block: MarkdownBlock; next: number } | null {
   const items: MarkdownListItem[] = []
   let i = start
@@ -208,11 +208,11 @@ function parseListAt(
       }
       const rest = task[2] ?? ''
       if (rest.trim() !== '' || raw.length > 1) {
-        item.blocks = parseBlocks([rest, ...raw.slice(1)])
+        item.blocks = parseBlockLines([rest, ...raw.slice(1)])
       }
       items.push(item)
     } else {
-      items.push({ blocks: parseBlocks(raw) })
+      items.push({ blocks: parseBlockLines(raw) })
     }
   }
   if (items.length === 0) return null
@@ -234,8 +234,6 @@ function startsOtherBlock(line: string): boolean {
     listKindFromLine(line) !== null
   )
 }
-
-const ATX = /^([ \t]*)(#{1,6})(.*)$/
 
 /**
  * Parse a sequence of lines into blocks. Used recursively for list item
@@ -378,7 +376,7 @@ function parseBlockLines(lines: string[]): MarkdownBlock[] {
       (marker.ordered ? marker.start === 1 || paragraph.length === 0 : true)
     ) {
       flushParagraph()
-      const parsed = parseListAt(lines, i, marker, parseBlockLines)
+      const parsed = parseListAt(lines, i, marker)
       if (parsed) {
         blocks.push(parsed.block)
         i = parsed.next
@@ -456,10 +454,29 @@ function parseInline(source: string): InlineNode[] {
       continue
     }
 
-    // Code spans: a backtick run closes at the next identical run.
+    // Code spans: an opening backtick run closes at the next run of
+    // exactly the same length (CommonMark); a shorter or longer run
+    // inside stays literal text.
     if (ch === '`') {
       const open = /^`+/.exec(source.slice(i))![0]
-      const closeIndex = source.indexOf(open, i + open.length)
+      let closeIndex = -1
+      let j = i + open.length
+      while (j < source.length) {
+        const tick = source.indexOf('`', j)
+        if (tick === -1) break
+        let runLength = 1
+        while (
+          tick + runLength < source.length &&
+          source[tick + runLength] === '`'
+        ) {
+          runLength++
+        }
+        if (runLength === open.length) {
+          closeIndex = tick
+          break
+        }
+        j = tick + runLength
+      }
       if (closeIndex !== -1) {
         const inner = source.slice(i + open.length, closeIndex)
         // One space at both ends is stripped, per CommonMark.
@@ -472,6 +489,7 @@ function parseInline(source: string): InlineNode[] {
         i = closeIndex + open.length
         continue
       }
+      // No closer of the same length: the opening run is literal text.
       text += open
       i += open.length
       continue

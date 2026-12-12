@@ -87,6 +87,11 @@ test('opens an entity, reads fresh contents, and restores the selection on reloa
   await expect(overlay).toContainText(
     'Deterministic sample body for Notes/Index.md.',
   )
+  // The optional source link shows when the contributing Provider supplies
+  // one; the sample does, deterministically.
+  await expect(
+    overlay.getByRole('link', { name: 'Open in source' }),
+  ).toHaveAttribute('href', 'sample://notes/index')
 
   // An empty Markdown body is explicit emptiness, not absence.
   await page.keyboard.press('Escape')

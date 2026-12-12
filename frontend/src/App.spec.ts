@@ -160,6 +160,7 @@ const TRAVEL_CONTENTS = contentsText(
         {
           title: 'Travel Index',
           relativePath: 'Notes/Index.md',
+          sourceUrl: 'sample://notes/index',
           bodyUrl: '/api/v1/projects/travel/notes/alpha/Notes/Index.md',
         },
       ],
@@ -793,11 +794,13 @@ describe('note overlay', () => {
           {
             title: 'Travel Index',
             relativePath: 'Notes/Index.md',
+            sourceUrl: 'sample://notes/index',
             bodyUrl: '/api/v1/projects/travel/notes/alpha/Notes/Index.md',
           },
           {
             title: 'Travel Empty',
             relativePath: 'Notes/Empty.md',
+            sourceUrl: 'sample://notes/empty',
             bodyUrl: '/api/v1/projects/travel/notes/alpha/Notes/Empty.md',
           },
         ],
@@ -857,6 +860,12 @@ describe('note overlay', () => {
     expect(wrapper.text()).toContain(
       'Deterministic sample body for Notes/Index.md.',
     )
+    // The sample supplies a source URL, so the overlay shows the link.
+    const sourceLink = overlay
+      .findAll('a')
+      .find((link) => link.text() === 'Open in source')
+    expect(sourceLink, 'source link').toBeDefined()
+    expect(sourceLink!.attributes('href')).toBe('sample://notes/index')
     // The contents view stays behind the overlay.
     expect(wrapper.text()).toContain('Notes (2)')
   })

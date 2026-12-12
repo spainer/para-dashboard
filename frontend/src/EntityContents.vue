@@ -25,6 +25,7 @@ import {
   type ContentsStream,
   type ContentsTask,
 } from './stream'
+import { problemMessage } from './problem'
 
 const props = defineProps<{
   category: Category
@@ -59,7 +60,7 @@ async function load(): Promise<void> {
     const response = await fetch(`/api/v1/${props.category}/${props.entityRef}`)
     const text = await response.text()
     if (!response.ok) {
-      throw new Error(`Request failed with HTTP ${response.status}.`)
+      throw new Error(problemMessage(text, response.status))
     }
     state.value = { phase: 'ready', stream: parseContentsStream(text) }
   } catch (error) {

@@ -616,11 +616,13 @@ def test_contents_route_streams_each_providers_contribution(
         {
             "title": "Travel Index",
             "relativePath": "Notes/Index.md",
+            "sourceUrl": "sample://notes/index",
             "bodyUrl": "/api/v1/projects/travel/notes/alpha/Notes/Index.md",
         },
         {
             "title": "Travel Empty",
             "relativePath": "Notes/Empty.md",
+            "sourceUrl": "sample://notes/empty",
             "bodyUrl": "/api/v1/projects/travel/notes/alpha/Notes/Empty.md",
         },
     ]

@@ -15,6 +15,7 @@ import UButton from '@nuxt/ui/components/Button.vue'
 
 import MarkdownView from './MarkdownView.vue'
 import { parseMarkdown } from './markdown'
+import { problemMessage } from './problem'
 import type { ContentsNote } from './stream'
 
 const props = defineProps<{ note: ContentsNote }>()
@@ -30,24 +31,6 @@ type BodyState =
 const state = ref<BodyState>({ phase: 'loading' })
 
 const uid = useId()
-
-/** The Problem document's detail when the error response carries one. */
-function problemMessage(text: string, status: number): string {
-  try {
-    const parsed: unknown = JSON.parse(text)
-    if (
-      typeof parsed === 'object' &&
-      parsed !== null &&
-      typeof (parsed as { detail?: unknown }).detail === 'string' &&
-      (parsed as { detail: string }).detail !== ''
-    ) {
-      return (parsed as { detail: string }).detail
-    }
-  } catch {
-    // Not a Problem document; fall back to the status line.
-  }
-  return `Request failed with HTTP ${status}.`
-}
 
 /**
  * Read the note body fresh over a relative, same-origin request. 404 is
