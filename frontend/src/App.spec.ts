@@ -781,3 +781,143 @@ describe('entity contents view', () => {
     expect(rows(wrapper, 'projects')).toContain('Travel')
   })
 })
+
+describe('note overlay', () => {
+  /** Travel's notes as the sample Provider lists them: an index and an empty. */
+  const TRAVEL_NOTES_CONTENTS = contentsText(
+    [ALPHA_SUMMARY],
+    [
+      {
+        providerId: 'alpha',
+        notes: [
+          {
+            title: 'Travel Index',
+            relativePath: 'Notes/Index.md',
+            bodyUrl: '/api/v1/projects/travel/notes/alpha/Notes/Index.md',
+          },
+          {
+            title: 'Travel Empty',
+            relativePath: 'Notes/Empty.md',
+            bodyUrl: '/api/v1/projects/travel/notes/alpha/Notes/Empty.md',
+          },
+        ],
+      },
+    ],
+    'success',
+  )
+
+  /** The sample bodies the backend streams for those notes. */
+  const NOTE_ROUTES: Record<string, string> = {
+    '/api/v1/projects/travel/notes/alpha/Notes/Index.md': JSON.stringify({
+      markdown: '# Travel\n\nDeterministic sample body for Notes/Index.md.\n',
+    }),
+    '/api/v1/projects/travel/notes/alpha/Notes/Empty.md': JSON.stringify({
+      markdown: '',
+    }),
+  }
+
+  function travelWithNotes() {
+    return stubRoutes({
+      '/api/v1/entities': LIST_STREAM,
+      '/api/v1/projects/travel': TRAVEL_NOTES_CONTENTS,
+      ...NOTE_ROUTES,
+    })
+  }
+
+  async function openTravelNotes() {
+    const wrapper = mount(App)
+    await flushPromises()
+    await entityButton(wrapper, 'projects', 'Travel').trigger('click')
+    await flushPromises()
+    return wrapper
+  }
+
+  function noteButton(wrapper: VueWrapper, title: string): DOMWrapper<Element> {
+    const button = wrapper
+      .findAll('button')
+      .find((candidate) => candidate.text().trim() === title)
+    expect(button, `note ${title}`).toBeDefined()
+    return button!
+  }
+
+  it('opens a note and renders its Markdown body', async () => {
+    const fetchMock = travelWithNotes()
+    const wrapper = await openTravelNotes()
+
+    await noteButton(wrapper, 'Travel Index').trigger('click')
+    await flushPromises()
+
+    // The overlay reads the owning Provider's body over the note route.
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/projects/travel/notes/alpha/Notes/Index.md',
+    )
+    const overlay = wrapper.get('[role="dialog"]')
+    expect(overlay.get('h2').text()).toBe('Travel Index')
+    expect(overlay.get('h1').text()).toBe('Travel')
+    expect(wrapper.text()).toContain(
+      'Deterministic sample body for Notes/Index.md.',
+    )
+    // The contents view stays behind the overlay.
+    expect(wrapper.text()).toContain('Notes (2)')
+  })
+
+  it('renders an empty note body as explicit emptiness', async () => {
+    travelWithNotes()
+    const wrapper = await openTravelNotes()
+
+    await noteButton(wrapper, 'Travel Empty').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[role="dialog"]').text()).toContain(
+      'This note is empty.',
+    )
+  })
+
+  it('reads the body again when a closed note is reopened', async () => {
+    const fetchMock = travelWithNotes()
+    const wrapper = await openTravelNotes()
+
+    await noteButton(wrapper, 'Travel Index').trigger('click')
+    await flushPromises()
+    // Escape closes the overlay wherever focus sits: the listener lives
+    // on the document (a detached mount never bubbles to it).
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+
+    await noteButton(wrapper, 'Travel Index').trigger('click')
+    await flushPromises()
+
+    const bodyReads = fetchMock.mock.calls.filter(
+      (call) =>
+        call[0] === '/api/v1/projects/travel/notes/alpha/Notes/Index.md',
+    )
+    expect(bodyReads).toHaveLength(2)
+    expect(wrapper.get('[role="dialog"]').get('h1').text()).toBe('Travel')
+  })
+
+  it('keeps a confirmed-absent note distinct inside the overlay', async () => {
+    stubRoutes({
+      '/api/v1/entities': LIST_STREAM,
+      '/api/v1/projects/travel': TRAVEL_NOTES_CONTENTS,
+      '/api/v1/projects/travel/notes/alpha/Notes/Index.md': {
+        status: 404,
+        body: JSON.stringify({
+          type: 'about:blank',
+          title: 'Not Found',
+          status: 404,
+          code: 'note_not_found',
+          detail: 'The owning Provider confirmed the note does not exist.',
+        }),
+      },
+    })
+    const wrapper = await openTravelNotes()
+
+    await noteButton(wrapper, 'Travel Index').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[role="dialog"]').text()).toContain(
+      'The owning Provider confirmed the note does not exist.',
+    )
+  })
+})

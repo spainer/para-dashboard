@@ -3,21 +3,24 @@
  * The entity-contents view for one selected PARA entity (issue #23).
  *
  * Every open reads all configured Providers fresh — including Providers
- * that did not list the entity — and never fetches bodies: files arrive as
- * download links, notes as metadata, task lists as trees. The parent
- * remounts this component per selection, so a previous view can never
- * outlive the selection it belonged to, and the view keeps loading,
- * explicit emptiness, and confirmed absence distinct.
+ * that did not list the entity. Files arrive as download links; notes as
+ * metadata whose titles open a read-only overlay (issue #25) that fetches
+ * the note body on demand; task lists as trees. The parent remounts this
+ * component per selection, so a previous view can never outlive the
+ * selection it belonged to, and the view keeps loading, explicit
+ * emptiness, and confirmed absence distinct.
  */
 import { computed, onMounted, ref } from 'vue'
 import UAlert from '@nuxt/ui/components/Alert.vue'
 import UButton from '@nuxt/ui/components/Button.vue'
 
+import NoteDialog from './NoteDialog.vue'
 import TaskNode from './TaskNode.vue'
 import {
   parseContentsStream,
   providerDisplayName,
   type Category,
+  type ContentsNote,
   type ContentsResult,
   type ContentsStream,
   type ContentsTask,
@@ -93,6 +96,21 @@ function entries<T>(
 const fileEntries = computed(() => entries((result) => result.files))
 const noteEntries = computed(() => entries((result) => result.notes))
 const taskListEntries = computed(() => entries((result) => result.taskLists))
+
+/**
+ * The note whose read-only overlay is open, if any (issue #25). The
+ * overlay is mounted per open (v-if below), so every open — and every
+ * reopen — fetches the note body fresh.
+ */
+const openNote = ref<ContentsNote | null>(null)
+
+function openNoteDialog(note: ContentsNote): void {
+  openNote.value = note
+}
+
+function closeNoteDialog(): void {
+  openNote.value = null
+}
 
 const hasContents = computed(
   () =>
@@ -218,7 +236,13 @@ const problemDescription = computed(() => {
               :key="`${entry.providerId}/${entry.item.relativePath}`"
               class="flex flex-wrap items-center gap-2"
             >
-              <span>{{ entry.item.title }}</span>
+              <button
+                type="button"
+                class="text-left underline"
+                @click="openNoteDialog(entry.item)"
+              >
+                {{ entry.item.title }}
+              </button>
               <span class="text-sm opacity-70">
                 {{ entry.item.relativePath }} ·
                 {{ providerLabel(entry.providerId) }}
@@ -251,5 +275,14 @@ const problemDescription = computed(() => {
         </section>
       </template>
     </template>
+
+    <!-- The read-only note overlay (issue #25), mounted per open so every
+         open fetches the body fresh. -->
+    <NoteDialog
+      v-if="openNote !== null"
+      :key="openNote.bodyUrl"
+      :note="openNote"
+      @close="closeNoteDialog"
+    />
   </div>
 </template>
