@@ -6,11 +6,10 @@ requires-python = ">=3.12"
 dependencies = [
     "litestar>=2.25.0",
     "uvicorn>=0.56.0",
-    # The bundled File provider plugin (providers/file): an independent
-    # distribution registered in the para_dashboard.providers entry-point
-    # group, installed with the dashboard so deployments get folder-backed
-    # file downloads out of the box.
-    "para-dashboard-file-provider",
+    # The dashboard knows no Provider plugins: it discovers them through the
+    # para_dashboard.providers entry-point group. Plugins import the contract
+    # declarations from this package (para_dashboard.provider) and declare a
+    # dependency on it; deployments install the plugins they opt into.
 ]
 
 [build-system]
@@ -27,10 +26,11 @@ testpaths = ["tests"]
 dev = [
     "httpx>=0.29.0",
     "jsonschema>=4.23",
-    # The deterministic sample Provider plugin (providers/sample): an
-    # independent distribution registered in the para_dashboard.providers
-    # entry-point group, installed here so the dev stack and tests get
-    # sample data through the real plugin mechanism.
+    # The bundled Provider plugins (providers/file, providers/sample): the
+    # dev stack and the test suite install both, so the real plugin mechanism
+    # — entry-point discovery, factory activation, the shared contract
+    # declarations — is exercised. They are not runtime dependencies.
+    "para-dashboard-file-provider",
     "para-dashboard-sample-provider",
     "pytest>=9.2.0",
     "pyyaml>=6.0",

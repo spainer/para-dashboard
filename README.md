@@ -235,17 +235,19 @@ beta); a deployment overrides `PARA_PROVIDERS` with its own.
 
 `providers/file` is the bundled File provider plugin (issue #24): the same
 independently packaged plugin shape as the sample, registered under the
-entry-point name `file`, but installed as a main backend dependency, so
-folder-backed file downloads are one `PARA_PROVIDERS` record away. It serves
-the regular files of a PARA folder tree: the entities are the immediate child
-directories of the four exact PARA category folders (`Projects`, `Areas`,
-`Resources`, `Archives`) under its root — including explicitly empty ones —
-and every regular file below an entity is listed at its entity-relative path,
-recursively, regardless of extension. Symlinks below the root are ignored
-everywhere, including links that point inside the root; a download streams
-the file's exact bytes as an attachment, and the open re-enforces containment
-and the no-symlink rule, so an entry substituted after listing fails the
-download instead of escaping the tree.
+entry-point name `file`. The dashboard knows no plugins: it discovers this
+one through the entry point like any other. A deployment opts into
+folder-backed file downloads by installing the plugin distribution alongside
+the dashboard; the dev stack and the test suite install it with `uv sync` in
+`backend/`. It serves the regular files of a PARA folder tree: the entities
+are the immediate child directories of the four exact PARA category folders
+(`Projects`, `Areas`, `Resources`, `Archives`) under its root — including
+explicitly empty ones — and every regular file below an entity is listed at
+its entity-relative path, recursively, regardless of extension. Symlinks
+below the root are ignored everywhere, including links that point inside the
+root; a download streams the file's exact bytes as an attachment, and the
+open re-enforces containment and the no-symlink rule, so an entry
+substituted after listing fails the download instead of escaping the tree.
 
 The plugin needs no credentials; `root` is its only setting — an absolute
 path to a real directory:

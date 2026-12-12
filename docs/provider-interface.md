@@ -135,6 +135,8 @@ class ProviderFactory(Protocol):
 def normalize_entity_name(name: str) -> str: ...
 ```
 
+The declarations live in the dashboard's public module `para_dashboard.provider` — the single copy plugins import. A plugin declares a dependency on the dashboard package and imports the declarations from it; it never copies them. This document is the oracle: change the declarations only by changing this document first.
+
 ## Identity and metadata
 
 - `EntityKey` is a category and an entity name. When listing entities, return the original spelling for display. For lookups, use the shared `normalize_entity_name()` on both names being compared: NFC, full Unicode case folding, trim and collapse Unicode whitespace to single ASCII spaces, then NFC again. Normalized names must be nonempty. Plain Python tuple equality does not perform this normalization. `("projects", "Travel")` and `("projects", "travel")` refer to the same entity; `("areas", "Travel")` is distinct.

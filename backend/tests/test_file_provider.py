@@ -35,7 +35,7 @@ from litestar.testing import TestClient
 from ndjson import ndjson_lines
 from para_dashboard.api.references import encode_relative_path, encode_segment
 from para_dashboard.app import create_app
-from para_dashboard.provider import normalize_entity_name
+from para_dashboard.provider import ProviderContractError, normalize_entity_name
 from para_dashboard.runtime import (
     ActiveProvider,
     ProviderRuntime,
@@ -703,25 +703,25 @@ def test_reads_fail_when_the_root_disappears(para_root: Path) -> None:
 
 def test_ambiguous_entity_lookup_fails_the_read(para_root: Path) -> None:
     """A category holding two spellings that normalize onto one key makes a
-    direct lookup ambiguous: the contract requires raising its
-    ProviderContractError instead of silently resolving to one directory. The
-    plugin cannot import the dashboard's class (independent distribution), so
-    it mirrors the declaration; the test pins the raised type by name."""
+    direct lookup ambiguous: the contract requires raising
+    ``ProviderContractError`` instead of silently resolving to one directory.
+    The plugin imports the declarations from the dashboard's public module
+    ``para_dashboard.provider``, so it raises the dashboard's own class: the
+    test pins the raised type by identity, the same identity the runtime
+    uses to recognize a contract violation (``provider_contract_error``)."""
     _write(_entity(para_root, "Projects", "Travel") / "upper.txt")
     _write(_entity(para_root, "Projects", "travel") / "lower.txt")
     runtime = _activated_runtime(para_root)
     instance = _active(runtime).instance
 
-    with pytest.raises(Exception) as excinfo:
+    with pytest.raises(ProviderContractError):
         asyncio.run(instance.read_entity(("projects", "Travel")))
-    assert type(excinfo.value).__name__ == "ProviderContractError"
 
     # The download fails the same way — it must not confirm absence for a
     # file that exists in the sibling directory.
-    with pytest.raises(Exception) as excinfo:
+    with pytest.raises(ProviderContractError):
         context = instance.open_file(("projects", "Travel"), "lower.txt")
         asyncio.run(context.__aenter__())
-    assert type(excinfo.value).__name__ == "ProviderContractError"
 
 
 def test_two_records_over_one_root_operate_independently(para_root: Path) -> None:

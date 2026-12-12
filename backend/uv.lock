@@ -430,7 +430,6 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "litestar" },
-    { name = "para-dashboard-file-provider" },
     { name = "uvicorn" },
 ]
 
@@ -438,6 +437,7 @@ dependencies = [
 dev = [
     { name = "httpx" },
     { name = "jsonschema" },
+    { name = "para-dashboard-file-provider" },
     { name = "para-dashboard-sample-provider" },
     { name = "pytest" },
     { name = "pyyaml" },
@@ -446,7 +446,6 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "litestar", specifier = ">=2.25.0" },
-    { name = "para-dashboard-file-provider", editable = "../providers/file" },
     { name = "uvicorn", specifier = ">=0.56.0" },
 ]
 
@@ -454,6 +453,7 @@ requires-dist = [
 dev = [
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "jsonschema", specifier = ">=4.23" },
+    { name = "para-dashboard-file-provider", editable = "../providers/file" },
     { name = "para-dashboard-sample-provider", editable = "../providers/sample" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -463,11 +463,23 @@ dev = [
 name = "para-dashboard-file-provider"
 version = "0.1.0"
 source = { editable = "../providers/file" }
+dependencies = [
+    { name = "para-dashboard" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "para-dashboard" }]
 
 [[package]]
 name = "para-dashboard-sample-provider"
 version = "0.1.0"
 source = { editable = "../providers/sample" }
+dependencies = [
+    { name = "para-dashboard" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "para-dashboard" }]
 
 [[package]]
 name = "pluggy"

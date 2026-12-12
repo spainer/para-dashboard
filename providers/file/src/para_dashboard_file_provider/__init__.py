@@ -30,9 +30,10 @@ file fails the read.
 The plugin needs no credentials; ``root`` is its only setting. A read-only
 bind mount of the PARA tree is the documented deployment (README).
 
-The contract declarations below mirror ``docs/provider-interface.md`` (the
-oracle). A plugin is an independent distribution, so it carries its own copy
-rather than importing the dashboard package.
+The contract declarations are imported from the dashboard's public module
+``para_dashboard.provider`` (contract: ``docs/provider-interface.md``): the
+declarations exist once, and the dashboard recognizes this plugin's
+``ProviderContractError`` by identity.
 """
 
 from __future__ import annotations
@@ -40,99 +41,19 @@ from __future__ import annotations
 import asyncio
 import mimetypes
 import os
-import re
 import stat
-import unicodedata
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 
-# --------------------------------------------------------------------------
-# Contract declarations mirrored from docs/provider-interface.md.
-# --------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, kw_only=True)
-class EntityIssue:
-    entity: tuple[str, str]  # (category, entity name)
-    kind: str = "read_failed"  # "read_failed" | "contract_error"
-
-
-@dataclass(frozen=True, kw_only=True)
-class EntityList:
-    entities: tuple[tuple[str, str], ...] = ()  # (category, entity name) pairs
-    issues: tuple[EntityIssue, ...] = ()
-
-
-@dataclass(frozen=True, kw_only=True)
-class SectionIssue:
-    section: str  # "files" | "notes" | "tasks"
-    kind: str = "read_failed"
-
-
-@dataclass(frozen=True, kw_only=True)
-class Item:
-    title: str
-    relative_path: str
-    source_url: str | None = None
-    created_at: datetime | None = None
-    last_modified_at: datetime | None = None
-
-
-@dataclass(frozen=True, kw_only=True)
-class File(Item):
-    size_bytes: int | None = None
-    mime_type: str | None = None
-
-
-@dataclass(frozen=True, kw_only=True)
-class Note(Item):
-    pass
-
-
-@dataclass(frozen=True, kw_only=True)
-class Task(Item):
-    status: str  # "open" | "completed"
-    due_date: date | None = None
-    children: tuple[Task, ...] = ()
-
-
-@dataclass(frozen=True, kw_only=True)
-class TaskList:
-    name: str
-    tasks: tuple[Task, ...]
-
-
-@dataclass(frozen=True, kw_only=True)
-class EntityContents:
-    files: tuple[File, ...] = ()
-    notes: tuple[Note, ...] = ()
-    task_lists: tuple[TaskList, ...] = ()
-    issues: tuple[SectionIssue, ...] = ()
-
-
-@dataclass(frozen=True, kw_only=True)
-class FileDownload:
-    filename: str
-    chunks: AsyncIterator[bytes]
-    mime_type: str | None = None
-    size_bytes: int | None = None
-
-
-class ProviderContractError(Exception):
-    """The Provider cannot return an unambiguous, valid result."""
-
-
-_WHITESPACE_RUN = re.compile(r"\s+")
-
-
-def normalize_entity_name(name: str) -> str:
-    """The contract's single entity-name normalization (mirrored from
-    docs/provider-interface.md: NFC, case folding, whitespace collapse)."""
-    folded = unicodedata.normalize("NFC", name).casefold()
-    collapsed = _WHITESPACE_RUN.sub(" ", folded).strip(" ")
-    return unicodedata.normalize("NFC", collapsed)
-
+from para_dashboard.provider import (
+    EntityContents,
+    EntityList,
+    File,
+    FileDownload,
+    ProviderContractError,
+    SectionIssue,
+    normalize_entity_name,
+)
 
 # --------------------------------------------------------------------------
 # The PARA folder layout.

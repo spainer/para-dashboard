@@ -37,102 +37,27 @@ through HTTP: ``item-absent`` (every read confirms absence), ``item-fail``
 timeout), ``item-contract`` (results the dashboard cannot use), and
 ``item-abort`` (a file stream that fails after its first block).
 
-The contract declarations below mirror ``docs/provider-interface.md`` (the
-oracle). A plugin is an independent distribution, so it carries its own copy
-rather than importing the dashboard package.
+The contract declarations are imported from the dashboard's public module
+``para_dashboard.provider`` (contract: ``docs/provider-interface.md``): the
+declarations exist once, shared by the dashboard and every plugin.
 """
 
 from __future__ import annotations
 
 import asyncio
-import re
-import unicodedata
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
-# --------------------------------------------------------------------------
-# Contract declarations mirrored from docs/provider-interface.md.
-# --------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, kw_only=True)
-class EntityIssue:
-    entity: tuple[str, str]  # (category, entity name)
-    kind: str = "read_failed"  # "read_failed" | "contract_error"
-
-
-@dataclass(frozen=True, kw_only=True)
-class EntityList:
-    entities: tuple[tuple[str, str], ...] = ()  # (category, entity name) pairs
-    issues: tuple[EntityIssue, ...] = ()
-
-
-@dataclass(frozen=True, kw_only=True)
-class SectionIssue:
-    section: str  # "files" | "notes" | "tasks"
-    kind: str = "read_failed"
-
-
-@dataclass(frozen=True, kw_only=True)
-class Item:
-    title: str
-    relative_path: str
-    source_url: str | None = None
-    created_at: datetime | None = None
-    last_modified_at: datetime | None = None
-
-
-@dataclass(frozen=True, kw_only=True)
-class File(Item):
-    size_bytes: int | None = None
-    mime_type: str | None = None
-
-
-@dataclass(frozen=True, kw_only=True)
-class Note(Item):
-    pass
-
-
-@dataclass(frozen=True, kw_only=True)
-class Task(Item):
-    status: str  # "open" | "completed"
-    due_date: date | None = None
-    children: tuple[Task, ...] = ()
-
-
-@dataclass(frozen=True, kw_only=True)
-class TaskList:
-    name: str
-    tasks: tuple[Task, ...]
-
-
-@dataclass(frozen=True, kw_only=True)
-class EntityContents:
-    files: tuple[File, ...] = ()
-    notes: tuple[Note, ...] = ()
-    task_lists: tuple[TaskList, ...] = ()
-    issues: tuple[SectionIssue, ...] = ()
-
-
-@dataclass(frozen=True, kw_only=True)
-class FileDownload:
-    filename: str
-    chunks: AsyncIterator[bytes]
-    mime_type: str | None = None
-    size_bytes: int | None = None
-
-
-_WHITESPACE_RUN = re.compile(r"\s+")
-
-
-def normalize_entity_name(name: str) -> str:
-    """The contract's single entity-name normalization (mirrored from
-    docs/provider-interface.md: NFC, case folding, whitespace collapse)."""
-    folded = unicodedata.normalize("NFC", name).casefold()
-    collapsed = _WHITESPACE_RUN.sub(" ", folded).strip(" ")
-    return unicodedata.normalize("NFC", collapsed)
-
+from para_dashboard.provider import (
+    EntityContents,
+    EntityIssue,
+    EntityList,
+    File,
+    FileDownload,
+    Note,
+    Task,
+    TaskList,
+    normalize_entity_name,
+)
 
 # --------------------------------------------------------------------------
 # Deterministic datasets.

@@ -3,7 +3,12 @@ name = "para-dashboard-sample-provider"
 version = "0.1.0"
 description = "Deterministic sample Provider plugin for the PARA dashboard (development and testing)."
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    # The plugin imports the contract declarations from the dashboard's
+    # public module para_dashboard.provider; the dashboard discovers the
+    # plugin through the entry-point group and knows nothing about it.
+    "para-dashboard",
+]
 
 [project.entry-points."para_dashboard.providers"]
 sample = "para_dashboard_sample_provider:factory"
