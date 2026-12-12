@@ -1,0 +1,21 @@
+[project]
+name = "para-dashboard-task-provider"
+version = "0.1.0"
+description = "Test task provider plugin for the PARA dashboard: a deterministic non-PARA task export explicitly mapped to Projects/travel."
+requires-python = ">=3.12"
+dependencies = [
+    # The plugin imports the contract declarations from the dashboard's
+    # public module para_dashboard.provider; the dashboard discovers the
+    # plugin through the entry-point group and knows nothing about it.
+    "para-dashboard",
+]
+
+[project.entry-points."para_dashboard.providers"]
+task = "para_dashboard_task_provider:factory"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/para_dashboard_task_provider"]

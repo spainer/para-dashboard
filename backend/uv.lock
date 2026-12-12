@@ -440,6 +440,7 @@ dev = [
     { name = "para-dashboard-file-provider" },
     { name = "para-dashboard-markdown-provider" },
     { name = "para-dashboard-sample-provider" },
+    { name = "para-dashboard-task-provider" },
     { name = "pytest" },
     { name = "pyyaml" },
 ]
@@ -457,6 +458,7 @@ dev = [
     { name = "para-dashboard-file-provider", editable = "../providers/file" },
     { name = "para-dashboard-markdown-provider", editable = "../providers/markdown" },
     { name = "para-dashboard-sample-provider", editable = "../providers/sample" },
+    { name = "para-dashboard-task-provider", editable = "../providers/task" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pyyaml", specifier = ">=6.0" },
 ]
@@ -487,6 +489,17 @@ requires-dist = [{ name = "para-dashboard" }]
 name = "para-dashboard-sample-provider"
 version = "0.1.0"
 source = { editable = "../providers/sample" }
+dependencies = [
+    { name = "para-dashboard" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "para-dashboard" }]
+
+[[package]]
+name = "para-dashboard-task-provider"
+version = "0.1.0"
+source = { editable = "../providers/task" }
 dependencies = [
     { name = "para-dashboard" },
 ]

@@ -27,13 +27,14 @@ dev = [
     "httpx>=0.29.0",
     "jsonschema>=4.23",
     # The bundled Provider plugins (providers/file, providers/markdown,
-    # providers/sample): the dev stack and the test suite install them, so
-    # the real plugin mechanism — entry-point discovery, factory activation,
-    # the shared contract declarations — is exercised. They are not runtime
-    # dependencies.
+    # providers/sample, providers/task): the dev stack and the test suite
+    # install them, so the real plugin mechanism — entry-point discovery,
+    # factory activation, the shared contract declarations — is exercised.
+    # They are not runtime dependencies.
     "para-dashboard-file-provider",
     "para-dashboard-markdown-provider",
     "para-dashboard-sample-provider",
+    "para-dashboard-task-provider",
     "pytest>=9.2.0",
     "pyyaml>=6.0",
 ]
@@ -42,3 +43,4 @@ dev = [
 para-dashboard-file-provider = { path = "../providers/file", editable = true }
 para-dashboard-markdown-provider = { path = "../providers/markdown", editable = true }
 para-dashboard-sample-provider = { path = "../providers/sample", editable = true }
+para-dashboard-task-provider = { path = "../providers/task", editable = true }
