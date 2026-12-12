@@ -18,8 +18,10 @@ at startup); with it unset the dashboard legitimately streams a start line
 with no Providers and an end line with `success`. The bundled File provider
 plugin (issue #24) serves regular files from a PARA folder tree; the bundled
 Markdown provider plugin (issue #25) serves folder-backed Markdown notes the
-same way; hierarchical tasks (#26) are the next slice. Undocumented
-`/api/v1` paths return the documented `route_not_found` problem 404.
+same way; the bundled Task provider plugin (issue #26) serves a
+deterministic non-PARA task export explicitly mapped onto `Projects/travel`.
+Undocumented `/api/v1` paths return the documented `route_not_found` problem
+404.
 
 ## Repository layout
 
@@ -28,7 +30,7 @@ same way; hierarchical tasks (#26) are the next slice. Undocumented
 | `dev.sh`     | One-command dev launcher: both services, one action    |
 | `backend/`   | Litestar app, uv-managed, package `para_dashboard`     |
 | `frontend/`  | Vue 3 + Nuxt UI + Vite app                             |
-| `providers/` | Independently packaged Provider plugins (sample, file, markdown) |
+| `providers/` | Independently packaged Provider plugins (sample, file, markdown, task) |
 | `docs/`      | REST contract (`openapi.yaml`), agent and domain docs  |
 | `.github/`   | CI push checks: pytest, Vitest, Playwright             |
 
@@ -300,8 +302,8 @@ Layout and failure rules:
   fails the read, and a file removed after listing confirms absence (404)
   rather than failing.
 - The plugin declares the `files` capability only: Markdown notes are served
-  by the Markdown provider plugin below, and hierarchical tasks (#26) belong
-  to another provider.
+  by the Markdown provider plugin below, and hierarchical tasks by the Task
+  provider plugin below.
 
 ### Markdown provider plugin
 
@@ -384,7 +386,63 @@ Layout and failure rules:
   the read, and a note removed after listing confirms absence (404) rather
   than failing.
 - The plugin declares the `notes` capability only: regular files belong to
-  the File provider, and hierarchical tasks (#26) to another provider.
+  the File provider, and hierarchical tasks to the Task provider plugin
+  below.
+
+### Task provider plugin
+
+`providers/task` is the bundled Task provider plugin (issue #26): the same
+independently packaged plugin shape as the sample, registered under the
+entry-point name `task`. The dashboard knows no plugins: it discovers this
+one through the entry point like any other. It simulates a non-PARA Source
+App — "Trip Planner" — whose deterministic task export is explicitly mapped
+onto the PARA destination `Projects/travel` (the issue #8 resolution): the
+enumeration reports exactly the entities the export maps to, and a contents
+read of one serves its named task lists. There is no Source App connection
+and no production credentials.
+
+The export is a deterministic tree of tasks; each source item either
+carries an explicit PARA mapping — an entity and a task-list name — or
+none. Mapped items are served as named task lists in order of first
+appearance, each keeping the source order of its items and subtasks, with
+independent per-task statuses (a completed child under an open parent, and
+the reverse), calendar due dates — including a fixed past due date on an
+open task, so it is deterministically overdue at any run time — and the
+optional Source App link and timestamps exactly where the Provider reports
+them. Unmapped items are omitted everywhere, their subtasks included, even
+a subtask that carries its own mapping. Task paths are synthetic
+(`Tasks/<list-slug>/<task-slug>.md`, nested under the parent's slug),
+matched exactly and case-sensitively, and unique across lists and nesting.
+
+The plugin takes no configuration. A record carrying `settings` or
+`credentials` fails activation — isolated to the affected Provider — instead
+of silently discarding them:
+
+```json
+[
+  {
+    "id": "tasks",
+    "displayName": "Tasks",
+    "plugin": "task"
+  }
+]
+```
+
+The plugin is installed by the dev stack and the test suite (`uv sync` in
+`backend/`) but is not activated there: `./dev.sh` and the Playwright suite
+configure the sample records, and the integrated task journey — merged
+providers, retry — belongs to issue #28. The backend tests reach it through
+the `task` entry point exactly as a deployment loads it.
+
+Capability and failure rules:
+
+- The plugin declares the `tasks` capability only: files and notes are
+  unsupported kinds, and a direct read of either reports absence.
+- An entity the export does not map to is confirmed absent; the contents
+  read resolves keys on its own, without a prior listing.
+- The frontend renders the task lists as trees and flags an open task past
+  its calendar due date as overdue; the Source App link appears only when
+  the Provider reported one.
 
 ## Frontend: install and start
 
