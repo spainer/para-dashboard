@@ -11,14 +11,15 @@ The dashboard implements the Provider runtime, entity browsing, and entity
 contents: `GET /api/v1/entities` streams one result per configured Provider
 and the page renders the merged result as a collapsible PARA category tree;
 selecting an entity streams its contents — files as download links, notes as
-metadata, task lists as trees — and file downloads stream exact bytes as
+metadata whose titles open a read-only overlay that fetches the note body on
+demand, task lists as trees — and file downloads stream exact bytes as
 attachments. Providers are deployment configuration (`PARA_PROVIDERS`, read
 at startup); with it unset the dashboard legitimately streams a start line
 with no Providers and an end line with `success`. The bundled File provider
-plugin (issue #24) serves regular files from a PARA folder tree;
-folder-backed Markdown notes (#25) and hierarchical tasks (#26) are the next
-slices. Undocumented `/api/v1` paths return the documented `route_not_found`
-problem 404.
+plugin (issue #24) serves regular files from a PARA folder tree; the bundled
+Markdown provider plugin (issue #25) serves folder-backed Markdown notes the
+same way; hierarchical tasks (#26) are the next slice. Undocumented
+`/api/v1` paths return the documented `route_not_found` problem 404.
 
 ## Repository layout
 
@@ -27,7 +28,7 @@ problem 404.
 | `dev.sh`     | One-command dev launcher: both services, one action    |
 | `backend/`   | Litestar app, uv-managed, package `para_dashboard`     |
 | `frontend/`  | Vue 3 + Nuxt UI + Vite app                             |
-| `providers/` | Independently packaged Provider plugins (sample, file) |
+| `providers/` | Independently packaged Provider plugins (sample, file, markdown) |
 | `docs/`      | REST contract (`openapi.yaml`), agent and domain docs  |
 | `.github/`   | CI push checks: pytest, Vitest, Playwright             |
 
@@ -296,8 +297,64 @@ Layout and failure rules:
   siblings alive behind one files-section error; opening an unreadable file
   fails the read, and a file removed after listing confirms absence (404)
   rather than failing.
-- The plugin declares the `files` capability only: folder-backed Markdown
-  notes (#25) and hierarchical tasks (#26) belong to other providers.
+- The plugin declares the `files` capability only: Markdown notes are served
+  by the Markdown provider plugin below, and hierarchical tasks (#26) belong
+  to another provider.
+
+### Markdown provider plugin
+
+`providers/markdown` is the bundled Markdown provider plugin (issue #25):
+the same independently packaged plugin shape as the sample, registered under
+the entry-point name `markdown`. The dashboard knows no plugins: it discovers
+this one through the entry point like any other. A deployment opts into
+folder-backed Markdown notes by installing the plugin distribution alongside
+the dashboard; the dev stack and the test suite install it with `uv sync` in
+`backend/`. It serves the Obsidian Markdown notes of a PARA folder tree on
+the same layout as the File provider: the entities are the immediate child
+directories of the four exact PARA category folders (`Projects`, `Areas`,
+`Resources`, `Archives`) under its root — including explicitly empty ones —
+and every regular file below an entity whose name ends in `.md`, in any
+case, is listed as a note at its entity-relative path, recursively. No
+vault markers or frontmatter are required, and empty notes are valid.
+Symlinks below the root are ignored everywhere, including links that point
+inside the root; a read re-enforces containment and the no-symlink rule
+component-wise, so an entry substituted after listing fails the read instead
+of escaping the tree.
+
+The plugin needs no credentials; `root` is its only setting — an absolute
+path to a real directory:
+
+```json
+[
+  {
+    "id": "notes",
+    "displayName": "Notes",
+    "plugin": "markdown",
+    "settings": { "root": "/srv/para" }
+  }
+]
+```
+
+A note body is the file's unrendered UTF-8 source, served exactly: no
+re-encoding, no substitution. The frontend renders it read-only — headings,
+lists with disabled task checkboxes, fenced and indented code, blockquotes,
+and links limited to safe destinations — and unresolved Obsidian syntax
+(`[[wikilinks]]`, tags, callout markers) stays legible literal text.
+
+Layout and failure rules:
+
+- Only immediate child directories of a category folder are entities; files
+  directly under the root or a category folder are not.
+- A missing root, a root that is not a real directory, or a category path
+  that exists but is not a directory fails the whole read; a missing category
+  folder simply contributes no entities.
+- Within an entity, a nested directory that cannot be read keeps its
+  readable notes alive behind one notes-section error; opening an
+  unreadable note — including one whose bytes are not valid UTF-8 — fails
+  the read, and a note removed after listing confirms absence (404) rather
+  than failing.
+- The plugin declares the `notes` capability only: regular files belong to
+  the File provider, and hierarchical tasks (#26) to another provider.
 
 ## Frontend: install and start
 
@@ -403,6 +460,21 @@ the dashboard can be verified three ways:
    download's filename is independent of the item's relative path),
    `content-length: 687`, and a minimal but genuinely openable single-page
    PDF as the body (the sample's deterministic data — not placeholder text).
+
+   A note's title opens the read-only overlay, which reads the body over
+   the note route (issue #25):
+
+   ```bash
+   curl -i http://127.0.0.1:8000/api/v1/projects/travel/notes/alpha/Notes/Index.md
+   ```
+
+   Expect `200`, `content-type: application/json`, and the `NoteBody`
+   document carrying the note's exact source — the sample's deterministic
+   body (newlines JSON-escaped):
+
+   ```json
+   {"markdown": "# Travel\n\nDeterministic sample body for Notes/Index.md.\n"}
+   ```
 
 2. **Relative same-origin read from the browse page** — open
    `http://localhost:5173/` in a browser. The page fetches
