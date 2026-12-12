@@ -842,10 +842,13 @@ def _unprivileged_argv(command: list[str]) -> list[str]:
 
 @pytest.fixture
 def unprivileged_base() -> Iterator[Path]:
-    """A world-readable base tree for the probe: pytest's own ``tmp_path``
-    is owner-only, which would block the unprivileged probe before the
-    test's permissions even matter."""
-    base = Path(tempfile.mkdtemp(prefix="file-provider-perm-", dir="/tmp/opencode"))
+    """A world-readable base tree for the probe, under the system temp
+    directory: every path component must stay traversable by the unprivileged
+    probe, and pytest's own ``tmp_path`` sits under an owner-only directory,
+    which would block it before the test's permissions even matter. The
+    system temp directory (``/tmp`` by default) is world-traversable on any
+    machine, so the probe's drop to an unprivileged user works everywhere."""
+    base = Path(tempfile.mkdtemp(prefix="file-provider-perm-"))
     os.chmod(base, 0o755)
     try:
         yield base
@@ -855,7 +858,7 @@ def unprivileged_base() -> Iterator[Path]:
 
 def _run_probe(base: Path, *relative_paths: str) -> dict[str, Any]:
     """Run the probe script unprivileged against ``base``; return its report."""
-    script_dir = Path(tempfile.mkdtemp(prefix="file-provider-probe-", dir="/tmp/opencode"))
+    script_dir = Path(tempfile.mkdtemp(prefix="file-provider-probe-"))
     script = script_dir / "probe.py"
     script.write_text(_PROBE_SOURCE)
     os.chmod(script, 0o644)
