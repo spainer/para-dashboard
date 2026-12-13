@@ -7,8 +7,10 @@
  * spelling is deterministic no matter which Provider answered first or how
  * the stream ordered its result lines.
  *
- * Progressive rendering of merges belongs to #27; this slice merges the
- * complete result set once.
+ * Progressive rendering (#27) calls ``mergeEntities`` on every stream
+ * snapshot, so a partial result set merges exactly like a complete one.
+ * A targeted Provider retry only replaces that Provider's result line and
+ * re-merges; the deterministic ordering keeps the rest of the tree stable.
  */
 
 import type { Category, Entity, ProviderResult } from './stream'

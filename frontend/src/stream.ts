@@ -10,8 +10,12 @@
  * The contents stream additionally distinguishes ``success``, ``partial``,
  * ``failed``, and confirmed ``absent`` on result and end lines.
  *
- * Issue #27 owns progressive rendering; this slice parses the whole stream
- * once the response text is complete.
+ * Issue #27 reads the streams progressively: ``readEntityStream`` and
+ * ``readContentsStream`` parse every documented line as it arrives and hand
+ * the stream read so far to a callback, so completed Provider results are
+ * usable before the stream ends. A stream that ends without its end line
+ * keeps the results that arrived (``end`` stays unset — no outcome is
+ * inferred); a line that violates the contract still rejects the read.
  */
 
 export type Category = 'projects' | 'areas' | 'resources' | 'archives'
@@ -65,11 +69,13 @@ export interface ProviderResult {
   errors: StreamError[]
 }
 
-/** The fully parsed stream. */
+/** A stream read so far. ``end`` is unset while the stream is still
+ * arriving and when the stream ended without its end line; the readers
+ * never infer a missing outcome. */
 export interface EntityStream {
   providers: ProviderSummary[]
   results: ProviderResult[]
-  end: { status: ListStatus }
+  end?: { status: ListStatus }
 }
 
 /** The stream text does not follow the documented contract. */
@@ -242,85 +248,102 @@ function parseResult(value: unknown, line: number): ProviderResult {
 }
 
 /**
- * The skeleton both documented streams share: split into lines, skip blank
- * lines, parse each line as JSON, and dispatch on ``type`` — at most one
- * start line, any number of result lines in completion order, and at most
- * one end line. The streams differ only in how a result line parses and
- * which end statuses the contract documents for them.
+ * The skeleton both documented streams share: parse each line as JSON and
+ * dispatch on ``type`` — at most one start line, any number of result lines
+ * in completion order, and at most one end line. The streams differ only in
+ * how a result line parses and which end statuses the contract documents
+ * for them. ``consume`` takes one already-trimmed line plus its number;
+ * blank lines are skipped but still counted, keeping the line numbers in
+ * error messages stable no matter how the lines arrive.
  */
-function parseStreamLines<TStatus extends string, TResult>(
-  text: string,
+function createStreamAccumulator<TStatus extends string, TResult>(
   endStatuses: readonly TStatus[],
   parseResultLine: (object: Record<string, unknown>, line: number) => TResult,
-): { providers: ProviderSummary[]; results: TResult[]; endStatus: TStatus } {
+): {
+  consume: (trimmed: string, lineNumber: number) => void
+  current: () => {
+    providers: ProviderSummary[]
+    results: TResult[]
+    end?: { status: TStatus }
+  }
+  finish: () => {
+    providers: ProviderSummary[]
+    results: TResult[]
+    end?: { status: TStatus }
+  }
+} {
   let providers: ProviderSummary[] | undefined
   let endStatus: TStatus | undefined
   const results: TResult[] = []
 
-  const lines = text.split('\n')
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = index + 1
-    const trimmed = lines[index].trim()
-    if (trimmed === '') {
-      continue
-    }
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(trimmed)
-    } catch {
-      fail(line, 'is not valid JSON')
-    }
-    const object = asObject(parsed, line)
-    const type = requireField(object, 'type', line)
-    if (type === 'start') {
-      if (providers !== undefined) {
-        fail(line, 'repeats the start line')
-      }
-      providers = parseStreamStart(object, line)
-    } else if (type === 'provider') {
-      results.push(parseResultLine(object, line))
-    } else if (type === 'end') {
-      if (endStatus !== undefined) {
-        fail(line, 'repeats the end line')
-      }
-      endStatus = asEnum(
-        requireField(object, 'status', line),
-        endStatuses,
-        'status',
-        line,
-      )
-    } else {
-      fail(line, `has unknown line type ${JSON.stringify(type)}`)
+  function snapshot() {
+    return {
+      providers: providers ?? [],
+      results: [...results],
+      end: endStatus === undefined ? undefined : { status: endStatus },
     }
   }
 
-  if (providers === undefined) {
-    throw new StreamParseError('stream ended without a start line')
+  return {
+    consume(trimmed: string, lineNumber: number): void {
+      if (trimmed === '') {
+        return
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(trimmed)
+      } catch {
+        fail(lineNumber, 'is not valid JSON')
+      }
+      const object = asObject(parsed, lineNumber)
+      const type = requireField(object, 'type', lineNumber)
+      if (type === 'start') {
+        if (providers !== undefined) {
+          fail(lineNumber, 'repeats the start line')
+        }
+        providers = parseStreamStart(object, lineNumber)
+      } else if (type === 'provider') {
+        results.push(parseResultLine(object, lineNumber))
+      } else if (type === 'end') {
+        if (endStatus !== undefined) {
+          fail(lineNumber, 'repeats the end line')
+        }
+        endStatus = asEnum(
+          requireField(object, 'status', lineNumber),
+          endStatuses,
+          'status',
+          lineNumber,
+        )
+      } else {
+        fail(lineNumber, `has unknown line type ${JSON.stringify(type)}`)
+      }
+    },
+    current: snapshot,
+    finish() {
+      if (providers === undefined) {
+        throw new StreamParseError('stream ended without a start line')
+      }
+      // A stream that ends without its end line was interrupted: the
+      // results read so far are kept and ``end`` stays unset. The readers
+      // never infer the missing outcome (issue #27).
+      return snapshot()
+    },
   }
-  if (endStatus === undefined) {
-    // The contract treats a stream that ends without an end line as
-    // interrupted: retain the results that arrived, and do not infer the
-    // missing Providers' results or dashboard-wide absence. This slice
-    // buffers the whole response before parsing (progressive rendering is
-    // #27), so an interrupted stream fails the whole read here; retaining
-    // partial results lands with #27.
-    throw new StreamParseError('stream ended without an end line')
-  }
-  return { providers, results, endStatus }
 }
 
 /**
  * Parse the full stream text into typed lines. Blank lines are ignored;
  * every other line must be one of the three documented types, and a stream
- * must carry a start line and an end line.
+ * must carry a start line. A stream that ends without its end line was
+ * interrupted: the results read so far are kept and ``end`` stays unset.
  */
 export function parseEntityStream(text: string): EntityStream {
-  const { providers, results, endStatus } = parseStreamLines(
-    text,
-    END_STATUSES,
-    parseResult,
-  )
-  return { providers, results, end: { status: endStatus } }
+  const accumulator = createStreamAccumulator(END_STATUSES, parseResult)
+  const lines = text.split('\n')
+  for (let index = 0; index < lines.length; index += 1) {
+    accumulator.consume(lines[index].trim(), index + 1)
+  }
+  return accumulator.finish()
 }
 
 // --------------------------------------------------------------------------
@@ -388,7 +411,7 @@ export interface ContentsResult {
 export interface ContentsStream {
   providers: ProviderSummary[]
   results: ContentsResult[]
-  end: { status: ContentsStatus }
+  end?: { status: ContentsStatus }
 }
 
 const CONTENTS_STATUSES = ['success', 'partial', 'failed', 'absent'] as const
@@ -588,14 +611,157 @@ function parseContentsResult(
 /**
  * Parse a full contents stream into typed lines. Blank lines are ignored;
  * every other line must be one of the three documented types, and a stream
- * must carry a start line and an end line. The contents end status may be
- * ``absent`` — confirmed absence — which the list stream never carries.
+ * must carry a start line. A stream that ends without its end line was
+ * interrupted: the results read so far are kept and ``end`` stays unset.
+ * The contents end status may be ``absent`` — confirmed absence — which
+ * the list stream never carries.
  */
 export function parseContentsStream(text: string): ContentsStream {
-  const { providers, results, endStatus } = parseStreamLines(
-    text,
-    CONTENTS_STATUSES,
-    parseContentsResult,
-  )
-  return { providers, results, end: { status: endStatus } }
+  const accumulator = createStreamAccumulator(CONTENTS_STATUSES, parseContentsResult)
+  const lines = text.split('\n')
+  for (let index = 0; index < lines.length; index += 1) {
+    accumulator.consume(lines[index].trim(), index + 1)
+  }
+  return accumulator.finish()
+}
+
+// --------------------------------------------------------------------------
+// Progressive reading (issue #27): render each contribution as it arrives.
+// --------------------------------------------------------------------------
+
+/** The part of ``fetch``'s Response the progressive readers use. */
+interface StreamResponse {
+  body?: ReadableStream<Uint8Array> | null
+  text: () => Promise<string>
+}
+
+/**
+ * Split a response body into lines as they arrive and hand each trimmed
+ * line to ``onLine``. A chunk boundary can split a line — or a multi-byte
+ * character — anywhere, so bytes are decoded incrementally and only whole
+ * lines are passed on; a trailing line without ``\n`` is delivered when the
+ * body ends. A response without a readable body falls back to reading the
+ * whole text at once.
+ */
+async function streamLines(
+  response: StreamResponse,
+  onLine: (trimmed: string, lineNumber: number) => void,
+): Promise<void> {
+  const body = response.body
+  if (body == null) {
+    const lines = (await response.text()).split('\n')
+    for (let index = 0; index < lines.length; index += 1) {
+      onLine(lines[index].trim(), index + 1)
+    }
+    return
+  }
+
+  const decoder = new TextDecoder()
+  const reader = body.getReader()
+  let buffer = ''
+  let lineNumber = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) {
+        break
+      }
+      buffer += decoder.decode(value, { stream: true })
+      let newline = buffer.indexOf('\n')
+      while (newline !== -1) {
+        lineNumber += 1
+        onLine(buffer.slice(0, newline).trim(), lineNumber)
+        buffer = buffer.slice(newline + 1)
+        newline = buffer.indexOf('\n')
+      }
+    }
+    buffer += decoder.decode()
+    if (buffer.trim() !== '') {
+      lineNumber += 1
+      onLine(buffer.trim(), lineNumber)
+    }
+  } catch (error) {
+    // A parse error mid-stream must not leave the connection open.
+    await reader.cancel().catch(() => {})
+    throw error
+  }
+}
+
+/**
+ * Read the entity list stream progressively: ``onProgress`` receives a
+ * snapshot after every parsed non-blank line, so the view can render each
+ * Provider's contribution as it completes. Resolves with the full stream
+ * once the body ends; a stream that ended without its end line keeps
+ * ``end`` unset.
+ */
+export async function readEntityStream(
+  response: StreamResponse,
+  onProgress?: (stream: EntityStream) => void,
+): Promise<EntityStream> {
+  const accumulator = createStreamAccumulator(END_STATUSES, parseResult)
+  await streamLines(response, (trimmed, lineNumber) => {
+    accumulator.consume(trimmed, lineNumber)
+    if (trimmed !== '') {
+      onProgress?.(accumulator.current())
+    }
+  })
+  return accumulator.finish()
+}
+
+/**
+ * Read the entity contents stream progressively, like ``readEntityStream``
+ * with the contents result parser and end statuses.
+ */
+export async function readContentsStream(
+  response: StreamResponse,
+  onProgress?: (stream: ContentsStream) => void,
+): Promise<ContentsStream> {
+  const accumulator = createStreamAccumulator(CONTENTS_STATUSES, parseContentsResult)
+  await streamLines(response, (trimmed, lineNumber) => {
+    accumulator.consume(trimmed, lineNumber)
+    if (trimmed !== '') {
+      onProgress?.(accumulator.current())
+    }
+  })
+  return accumulator.finish()
+}
+
+/**
+ * Derive the list stream's end status from the results read so far,
+ * mirroring the backend: no results or every Provider succeeded is
+ * ``success``; every Provider failed is ``failed``; anything else is
+ * ``partial``. Used when a targeted retry covers every Provider the start
+ * line announced, but the interrupted stream never sent an end line.
+ */
+export function listEndStatus(results: ProviderResult[]): ListStatus {
+  if (results.length === 0 || results.every((result) => result.status === 'success')) {
+    return 'success'
+  }
+  if (results.every((result) => result.status === 'failed')) {
+    return 'failed'
+  }
+  return 'partial'
+}
+
+/**
+ * Derive the contents stream's end status from the results read so far,
+ * mirroring the backend: no results is ``absent``; every Provider failed is
+ * ``failed``; any Provider error is ``partial`` — even when every other
+ * Provider confirmed absence; otherwise ``success`` when any Provider
+ * reported the entity and ``absent`` when all confirmed absence.
+ */
+export function contentsEndStatus(results: ContentsResult[]): ContentsStatus {
+  if (results.length === 0) {
+    return 'absent'
+  }
+  if (results.every((result) => result.status === 'failed')) {
+    return 'failed'
+  }
+  if (results.some((result) => result.status === 'failed' || result.status === 'partial')) {
+    return 'partial'
+  }
+  if (results.some((result) => result.status === 'success')) {
+    return 'success'
+  }
+  return 'absent'
 }

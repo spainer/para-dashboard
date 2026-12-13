@@ -17,8 +17,9 @@ import UButton from '@nuxt/ui/components/Button.vue'
 import NoteDialog from './NoteDialog.vue'
 import TaskNode from './TaskNode.vue'
 import {
-  parseContentsStream,
+  contentsEndStatus,
   providerDisplayName,
+  readContentsStream,
   type Category,
   type ContentsNote,
   type ContentsResult,
@@ -37,10 +38,21 @@ const emit = defineEmits<{ close: [] }>()
 
 type LoadState =
   | { phase: 'loading' }
-  | { phase: 'ready'; stream: ContentsStream }
+  | {
+      phase: 'ready'
+      stream: ContentsStream
+      /** True while the stream is still arriving: results render
+       * progressively and retry stays out of the way. */
+      reading: boolean
+    }
   | { phase: 'failed'; message: string }
 
 const state = ref<LoadState>({ phase: 'loading' })
+
+/** Per-Provider retry progress and scoped errors, keyed by Provider ID.
+ * Kept beside ``state`` because progressive snapshots replace it wholesale. */
+const retrying = ref<Record<string, boolean>>({})
+const retryErrors = ref<Record<string, string>>({})
 
 const CATEGORY_LABELS: Record<Category, string> = {
   projects: 'Projects',
@@ -51,23 +63,132 @@ const CATEGORY_LABELS: Record<Category, string> = {
 
 /**
  * Read the entity's contents fresh over a relative, same-origin request —
- * the documented contents route, never a cached view. Issue #27 owns
- * progressive rendering; this slice parses the whole stream once it lands.
+ * the documented contents route, never a cached view — and render it
+ * progressively (issue #27): every completed contribution lands as soon as
+ * its result line arrives. A stream that ends without its end line keeps
+ * the results read so far, and each Provider whose contribution is missing
+ * or degraded can be retried on its own.
  */
 async function load(): Promise<void> {
   state.value = { phase: 'loading' }
+  retrying.value = {}
+  retryErrors.value = {}
   try {
     const response = await fetch(`/api/v1/${props.category}/${props.entityRef}`)
-    const text = await response.text()
     if (!response.ok) {
-      throw new Error(problemMessage(text, response.status))
+      throw new Error(problemMessage(await response.text(), response.status))
     }
-    state.value = { phase: 'ready', stream: parseContentsStream(text) }
+    const stream = await readContentsStream(response, (snapshot) => {
+      state.value = { phase: 'ready', stream: snapshot, reading: true }
+    })
+    state.value = { phase: 'ready', stream, reading: false }
   } catch (error) {
     state.value = {
       phase: 'failed',
       message: error instanceof Error ? error.message : String(error),
     }
+  }
+}
+
+/** Providers whose contribution is missing or degraded: partial, failed,
+ * or absent from the results entirely. ``success`` is never retryable. */
+const retryableProviders = computed(() => {
+  const current = state.value
+  if (current.phase !== 'ready') {
+    return []
+  }
+  return current.stream.providers.filter((provider) => {
+    const result = current.stream.results.find(
+      (entry) => entry.providerId === provider.id,
+    )
+    return (
+      result === undefined ||
+      result.status === 'partial' ||
+      result.status === 'failed'
+    )
+  })
+})
+
+/**
+ * Re-read one Provider on its own (``?providerId=``) and replace its slot
+ * in the results, leaving every other contribution visible. A retry that
+ * fails keeps the previous result and reports a scoped error; a retry
+ * whose stream carries no line for the Provider drops the stale slot
+ * instead of restoring stale data.
+ */
+async function retryProvider(providerId: string): Promise<void> {
+  if (state.value.phase !== 'ready' || retrying.value[providerId] === true) {
+    return
+  }
+  retrying.value = { ...retrying.value, [providerId]: true }
+  try {
+    const response = await fetch(
+      `/api/v1/${props.category}/${props.entityRef}?providerId=${encodeURIComponent(
+        providerId,
+      )}`,
+    )
+    if (!response.ok) {
+      throw new Error(problemMessage(await response.text(), response.status))
+    }
+    const stream = await readContentsStream(response)
+    applyRetry(
+      providerId,
+      stream.results.find((entry) => entry.providerId === providerId),
+    )
+  } catch (error) {
+    retryErrors.value = {
+      ...retryErrors.value,
+      [providerId]: `Retry failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    }
+  } finally {
+    const pending = { ...retrying.value }
+    delete pending[providerId]
+    retrying.value = pending
+  }
+}
+
+/** Merge one retry outcome into the current results, in place. */
+function applyRetry(
+  providerId: string,
+  retry: ContentsResult | undefined,
+): void {
+  if (state.value.phase !== 'ready') {
+    return
+  }
+  const current = state.value.stream
+  const results = [...current.results]
+  const index = results.findIndex((entry) => entry.providerId === providerId)
+  if (retry !== undefined) {
+    if (index === -1) {
+      results.push(retry)
+    } else {
+      results[index] = retry
+    }
+  } else if (index !== -1) {
+    // The retry stream had no line for this Provider: drop the stale slot
+    // rather than restoring stale data.
+    results.splice(index, 1)
+  }
+  // An interrupted stream never sent its end line. Once every Provider the
+  // start line announced has a result, the end status can be derived from
+  // the merged results — otherwise the stream stays interrupted. A complete
+  // stream re-derives its end status so a retry can clear a stale one.
+  const covered = current.providers.every((provider) =>
+    results.some((entry) => entry.providerId === provider.id),
+  )
+  const errors = { ...retryErrors.value }
+  delete errors[providerId]
+  retryErrors.value = errors
+  state.value = {
+    phase: 'ready',
+    stream: {
+      providers: current.providers,
+      results,
+      end: covered ? { status: contentsEndStatus(results) } : current.end,
+    },
+    reading: false,
   }
 }
 
@@ -177,23 +298,69 @@ const problemDescription = computed(() => {
     </template>
 
     <template v-else>
-      <!-- Confirmed absence: every Provider answered, none reports the entity. -->
+      <p v-if="state.reading" class="text-sm opacity-70">
+        Loading contents…
+      </p>
+
+      <!-- Confirmed absence: every Provider answered, none reports the
+           entity. Only a completed stream confirms absence — an interrupted
+           stream keeps ``end`` unset and never claims it. -->
       <UAlert
-        v-if="state.stream.end.status === 'absent'"
+        v-if="state.stream.end?.status === 'absent'"
         color="info"
         title="No Provider reports this entity."
         description="Every configured Provider confirmed the entity does not exist."
       />
 
       <template v-else>
+        <!-- An interrupted stream (issue #27): the results read so far stay
+             visible, and no outcome is inferred for the Providers whose
+             results never arrived. -->
         <UAlert
-          v-if="state.stream.end.status === 'partial'"
+          v-if="!state.reading && state.stream.end === undefined"
+          color="warning"
+          title="Stream interrupted — showing the results read so far"
+          description="The stream ended before its end line. The contributions read so far stay visible."
+        />
+
+        <!-- Per-Provider retry (issue #27): replace one Provider's
+             contribution without re-reading the others. -->
+        <div
+          v-if="!state.reading && retryableProviders.length > 0"
+          class="flex flex-col gap-1.5"
+        >
+          <div
+            v-for="provider in retryableProviders"
+            :key="provider.id"
+            class="flex flex-wrap items-center gap-2 text-sm"
+          >
+            <span class="font-medium">{{ provider.displayName }}</span>
+            <UButton
+              size="xs"
+              variant="outline"
+              :aria-label="`Retry ${provider.displayName}`"
+              :disabled="retrying[provider.id] === true"
+              @click="retryProvider(provider.id)"
+            >
+              {{ retrying[provider.id] === true ? 'Retrying…' : 'Retry' }}
+            </UButton>
+            <span
+              v-if="retryErrors[provider.id] !== undefined"
+              class="text-red-600"
+            >
+              {{ retryErrors[provider.id] }}
+            </span>
+          </div>
+        </div>
+
+        <UAlert
+          v-if="state.stream.end?.status === 'partial'"
           color="warning"
           title="Stream ended with status &quot;partial&quot;"
           :description="problemDescription"
         />
         <UAlert
-          v-if="state.stream.end.status === 'failed'"
+          v-if="state.stream.end?.status === 'failed'"
           color="error"
           title="Stream ended with status &quot;failed&quot;"
           :description="problemDescription"
@@ -202,7 +369,7 @@ const problemDescription = computed(() => {
         <!-- Explicit emptiness: presence is confirmed, the contents are none.
              Distinct from confirmed absence above. -->
         <p
-          v-if="state.stream.end.status === 'success' && !hasContents"
+          v-if="state.stream.end?.status === 'success' && !hasContents"
           class="text-sm opacity-70"
         >
           This entity has no files, notes, or tasks.

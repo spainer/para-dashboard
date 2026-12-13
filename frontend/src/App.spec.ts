@@ -255,6 +255,54 @@ function deferredResponse() {
   }
 }
 
+/** An entity fixture with the contentsUrl the stream contract requires. */
+function withContentsUrl(
+  entities: { category: string; entityRef: string; name: string }[],
+): Record<string, unknown>[] {
+  return entities.map((entity) => ({
+    ...entity,
+    contentsUrl: `/api/v1/${entity.category}/${entity.entityRef}`,
+  }))
+}
+
+/**
+ * A fetch response whose NDJSON body arrives line-by-line on demand — the
+ * stream boundary progressive reads render against (issue #27).
+ */
+function progressiveResponse() {
+  const encoder = new TextEncoder()
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  const body = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c
+    },
+  })
+  return {
+    response: {
+      ok: true,
+      status: 200,
+      body,
+      text: async (): Promise<string> => '',
+    },
+    send(line: Record<string, unknown>): void {
+      controller.enqueue(encoder.encode(JSON.stringify(line) + '\n'))
+    },
+    close(): void {
+      controller.close()
+    },
+  }
+}
+
+/** The per-Provider retry button of one Provider, by display name. */
+function retryButton(
+  wrapper: VueWrapper,
+  displayName: string,
+): DOMWrapper<Element> {
+  const button = wrapper.find(`button[aria-label="Retry ${displayName}"]`)
+  expect(button.exists(), `retry button for ${displayName}`).toBe(true)
+  return button
+}
+
 /** The rendered entity rows of one category, as display names. */
 function rows(wrapper: VueWrapper, category: string): string[] {
   return wrapper
@@ -471,6 +519,393 @@ describe('entity browse page', () => {
 
     expect(wrapper.text()).toContain('Could not load entities')
     expect(wrapper.text()).toContain('not valid JSON')
+  })
+})
+
+describe('progressive results and Provider retry (issue #27)', () => {
+  it('renders each contribution as its result line arrives', async () => {
+    const stream = progressiveResponse()
+    vi.stubGlobal('fetch', vi.fn(async () => stream.response))
+    const wrapper = mount(App)
+    await flushPromises()
+
+    // The start line names both Providers; nothing has been reported yet.
+    stream.send({ type: 'start', providers: [ALPHA_SUMMARY, BETA_SUMMARY] })
+    await flushPromises()
+    expect(wrapper.text()).toContain('Loading entities…')
+    expect(wrapper.text()).toContain('Alpha')
+    expect(rows(wrapper, 'projects')).toEqual(['No entities in this category.'])
+    // Retry stays out of the way while the stream is still reading.
+    expect(wrapper.find('button[aria-label="Retry Alpha"]').exists()).toBe(
+      false,
+    )
+
+    // beta's result lands first: its entities render before alpha's,
+    // including beta's own spelling of travel.
+    stream.send({
+      type: 'provider',
+      providerId: 'beta',
+      status: 'success',
+      entities: withContentsUrl(BETA_ENTITIES),
+      errors: [],
+    })
+    await flushPromises()
+    expect(rows(wrapper, 'archives')).toEqual(['2024 Backups'])
+    expect(rows(wrapper, 'projects')).toEqual(['Home Server', 'travel'])
+
+    // alpha's result lands; the merged tree gains its entities.
+    stream.send({
+      type: 'provider',
+      providerId: 'alpha',
+      status: 'success',
+      entities: withContentsUrl(ALPHA_ENTITIES),
+      errors: [],
+    })
+    await flushPromises()
+    expect(rows(wrapper, 'projects')).toEqual([
+      'Home Server',
+      'Travel',
+      'Website Redesign',
+    ])
+
+    // The end line completes the read: no more loading hint.
+    stream.send({ type: 'end', status: 'success' })
+    stream.close()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Loading entities…')
+  })
+
+  it('retains an interrupted stream’s results and retries one Provider', async () => {
+    const interrupted = progressiveResponse()
+    const retry = progressiveResponse()
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === '/api/v1/entities') {
+        return interrupted.response
+      }
+      if (url === '/api/v1/entities?providerId=alpha') {
+        return retry.response
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(App)
+    await flushPromises()
+
+    // beta reports, then the connection drops: no end line.
+    interrupted.send({
+      type: 'start',
+      providers: [ALPHA_SUMMARY, BETA_SUMMARY],
+    })
+    interrupted.send({
+      type: 'provider',
+      providerId: 'beta',
+      status: 'success',
+      entities: withContentsUrl(BETA_ENTITIES),
+      errors: [],
+    })
+    interrupted.close()
+    await flushPromises()
+
+    // beta's contribution stays visible; the stream is interrupted.
+    expect(rows(wrapper, 'archives')).toEqual(['2024 Backups'])
+    expect(wrapper.text()).toContain('Stream interrupted')
+    // alpha has no result: only alpha is retryable.
+    expect(retryButton(wrapper, 'Alpha')).toBeDefined()
+    expect(wrapper.find('button[aria-label="Retry Beta"]').exists()).toBe(false)
+
+    await retryButton(wrapper, 'Alpha').trigger('click')
+    await flushPromises()
+    expect(retryButton(wrapper, 'Alpha').text()).toContain('Retrying…')
+
+    retry.send({ type: 'start', providers: [ALPHA_SUMMARY] })
+    retry.send({
+      type: 'provider',
+      providerId: 'alpha',
+      status: 'success',
+      entities: withContentsUrl(ALPHA_ENTITIES),
+      errors: [],
+    })
+    retry.send({ type: 'end', status: 'success' })
+    retry.close()
+    await flushPromises()
+
+    // alpha's entities merged in; beta's stayed; the retry read the one
+    // Provider on its own, and the derived end cleared the notice.
+    expect(rows(wrapper, 'projects')).toEqual([
+      'Home Server',
+      'Travel',
+      'Website Redesign',
+    ])
+    expect(rows(wrapper, 'archives')).toEqual(['2024 Backups'])
+    expect(wrapper.text()).not.toContain('Stream interrupted')
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/entities?providerId=alpha',
+    )
+  })
+
+  it('replaces the retried Provider’s contribution without restoring stale data', async () => {
+    const first = progressiveResponse()
+    const retry = progressiveResponse()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/v1/entities') {
+          return first.response
+        }
+        if (url === '/api/v1/entities?providerId=alpha') {
+          return retry.response
+        }
+        throw new Error(`unexpected fetch ${url}`)
+      }),
+    )
+
+    const wrapper = mount(App)
+    await flushPromises()
+
+    // A complete partial stream: alpha reported Travel with a scoped
+    // error, beta failed.
+    first.send({ type: 'start', providers: [ALPHA_SUMMARY, BETA_SUMMARY] })
+    first.send({
+      type: 'provider',
+      providerId: 'alpha',
+      status: 'partial',
+      entities: withContentsUrl([
+        { category: 'projects', entityRef: 'travel', name: 'Travel' },
+      ]),
+      errors: [
+        { code: 'provider_contract_error', message: 'collision in travel' },
+      ],
+    })
+    first.send({
+      type: 'provider',
+      providerId: 'beta',
+      status: 'failed',
+      entities: [],
+      errors: [
+        {
+          code: 'provider_unavailable',
+          message: 'The Provider could not be loaded or initialized.',
+        },
+      ],
+    })
+    first.send({ type: 'end', status: 'partial' })
+    first.close()
+    await flushPromises()
+
+    expect(rows(wrapper, 'projects')).toEqual(['Travel'])
+    expect(wrapper.text()).toContain('Stream ended with status "partial"')
+    expect(wrapper.text()).toContain('alpha: collision in travel')
+
+    // alpha re-read cleanly: the retry replaces its slot, so the retry
+    // outcome stands in for the previous contribution.
+    await retryButton(wrapper, 'Alpha').trigger('click')
+    retry.send({ type: 'start', providers: [ALPHA_SUMMARY] })
+    retry.send({
+      type: 'provider',
+      providerId: 'alpha',
+      status: 'success',
+      entities: withContentsUrl([
+        { category: 'projects', entityRef: 'travel', name: 'Travel Plan' },
+      ]),
+      errors: [],
+    })
+    retry.send({ type: 'end', status: 'success' })
+    retry.close()
+    await flushPromises()
+
+    // The replacement stands: the old row and alpha's scoped error are
+    // gone, not restored. beta's failed result stays visible and
+    // retryable, and the derived end is still partial.
+    expect(rows(wrapper, 'projects')).toEqual(['Travel Plan'])
+    expect(wrapper.text()).not.toContain('alpha: collision in travel')
+    expect(wrapper.text()).toContain('Stream ended with status "partial"')
+    expect(retryButton(wrapper, 'Beta')).toBeDefined()
+    expect(wrapper.find('button[aria-label="Retry Alpha"]').exists()).toBe(
+      false,
+    )
+  })
+
+  it('keeps the previous result and reports a scoped error when a retry fails', async () => {
+    const first = progressiveResponse()
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === '/api/v1/entities') {
+        return first.response
+      }
+      if (url === '/api/v1/entities?providerId=beta') {
+        return {
+          ok: false,
+          status: 502,
+          text: async (): Promise<string> => '',
+        }
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(App)
+    await flushPromises()
+
+    first.send({ type: 'start', providers: [ALPHA_SUMMARY, BETA_SUMMARY] })
+    first.send({
+      type: 'provider',
+      providerId: 'alpha',
+      status: 'success',
+      entities: withContentsUrl(ALPHA_ENTITIES),
+      errors: [],
+    })
+    first.send({
+      type: 'provider',
+      providerId: 'beta',
+      status: 'failed',
+      entities: [],
+      errors: [
+        {
+          code: 'provider_unavailable',
+          message: 'The Provider could not be loaded or initialized.',
+        },
+      ],
+    })
+    first.send({ type: 'end', status: 'partial' })
+    first.close()
+    await flushPromises()
+
+    await retryButton(wrapper, 'Beta').trigger('click')
+    await flushPromises()
+
+    // The failed retry kept every previous result and reported the error
+    // scoped to beta; the retry stays offered.
+    expect(wrapper.text()).toContain(
+      'Retry failed: Request failed with HTTP 502.',
+    )
+    expect(rows(wrapper, 'projects')).toContain('Travel')
+    expect(wrapper.text()).toContain('Stream ended with status "partial"')
+    expect(retryButton(wrapper, 'Beta')).toBeDefined()
+  })
+
+  it('reports an all-failed stream and offers each Provider for retry', async () => {
+    stubFetch(
+      200,
+      streamText(
+        [ALPHA_SUMMARY, BETA_SUMMARY],
+        [
+          {
+            providerId: 'alpha',
+            entities: [],
+            status: 'failed',
+            errors: [
+              {
+                code: 'provider_unavailable',
+                message: 'The Provider could not be loaded or initialized.',
+              },
+            ],
+          },
+          {
+            providerId: 'beta',
+            entities: [],
+            status: 'failed',
+            errors: [
+              {
+                code: 'provider_timeout',
+                message: 'The Provider did not answer within the read deadline.',
+              },
+            ],
+          },
+        ],
+        'failed',
+      ),
+    )
+    const wrapper = mount(App)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Stream ended with status "failed"')
+    expect(wrapper.text()).toContain(
+      'alpha: The Provider could not be loaded or initialized.',
+    )
+    expect(wrapper.text()).toContain(
+      'beta: The Provider did not answer within the read deadline.',
+    )
+    // Both Providers are retryable; nothing rendered from either.
+    expect(retryButton(wrapper, 'Alpha')).toBeDefined()
+    expect(retryButton(wrapper, 'Beta')).toBeDefined()
+    expect(rows(wrapper, 'projects')).toEqual(['No entities in this category.'])
+  })
+
+  it('retains an interrupted contents stream and retries one Provider', async () => {
+    const interrupted = progressiveResponse()
+    const retry = progressiveResponse()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/v1/entities') {
+          return { ok: true, status: 200, text: async () => LIST_STREAM }
+        }
+        if (url === '/api/v1/projects/travel') {
+          return interrupted.response
+        }
+        if (url === '/api/v1/projects/travel?providerId=ghost') {
+          return retry.response
+        }
+        throw new Error(`unexpected fetch ${url}`)
+      }),
+    )
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await entityButton(wrapper, 'projects', 'Travel').trigger('click')
+    await flushPromises()
+
+    // alpha reports, then the connection drops: no end line.
+    interrupted.send({
+      type: 'start',
+      providers: [ALPHA_SUMMARY, { id: 'ghost', displayName: 'Ghost' }],
+    })
+    interrupted.send({
+      type: 'provider',
+      providerId: 'alpha',
+      status: 'success',
+      files: [
+        {
+          title: 'Travel Checklist',
+          relativePath: 'Files/Checklist.pdf',
+          downloadUrl:
+            '/api/v1/projects/travel/files/alpha/Files/Checklist.pdf',
+        },
+      ],
+      notes: [],
+      taskLists: [],
+      errors: [],
+    })
+    interrupted.close()
+    await flushPromises()
+
+    // alpha's files stay visible; the stream is interrupted and claims no
+    // absence.
+    expect(wrapper.text()).toContain('Files (1)')
+    expect(wrapper.text()).toContain('Stream interrupted')
+    expect(wrapper.text()).not.toContain('No Provider reports this entity.')
+
+    // Retrying Ghost replaces nothing of alpha's and clears the notice.
+    await retryButton(wrapper, 'Ghost').trigger('click')
+    retry.send({
+      type: 'start',
+      providers: [{ id: 'ghost', displayName: 'Ghost' }],
+    })
+    retry.send({
+      type: 'provider',
+      providerId: 'ghost',
+      status: 'absent',
+      files: [],
+      notes: [],
+      taskLists: [],
+      errors: [],
+    })
+    retry.send({ type: 'end', status: 'absent' })
+    retry.close()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Files (1)')
+    expect(wrapper.text()).not.toContain('Stream interrupted')
   })
 })
 
