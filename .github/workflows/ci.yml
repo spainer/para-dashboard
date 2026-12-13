@@ -4,8 +4,10 @@ name: CI
 # browser suite run against every branch push and every v* tag push, on the
 # commit being pushed. The browser job starts the documented services (README:
 # "Backend/Frontend: install and start") with the repository's sample Provider
-# plugin configured; the other jobs run the documented test commands. No
-# production credentials are needed: the backend tests are hermetic about
+# plugin configured; the other jobs run the documented test commands — the
+# backend run includes the integrated V1 acceptance journey (issue #28):
+# the real File, Markdown, and Task provider plugins over one shared root.
+# No production credentials are needed: the backend tests are hermetic about
 # Provider configuration and the browser job uses deterministic local sample
 # data. A job fails the run when its tests fail. Any v* tag runs the same
 # checks; release publication stays a separate workflow, restricted to the

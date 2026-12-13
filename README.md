@@ -430,9 +430,12 @@ of silently discarding them:
 
 The plugin is installed by the dev stack and the test suite (`uv sync` in
 `backend/`) but is not activated there: `./dev.sh` and the Playwright suite
-configure the sample records, and the integrated task journey — merged
-providers, retry — belongs to issue #28. The backend tests reach it through
-the `task` entry point exactly as a deployment loads it.
+configure the sample records. The backend tests reach it through the `task`
+entry point exactly as a deployment loads it. The integrated journey — the
+File, Markdown, and Task plugins over one real shared root, merged
+providers, and targeted retry — is the standalone HTTP acceptance suite
+`tests/test_acceptance_journey.py` (issue #28), which runs in the backend
+push check without production credentials.
 
 Capability and failure rules:
 
@@ -610,7 +613,9 @@ run when any check fails. Three jobs run in parallel:
 
 | Job        | Checks                                                                            |
 | ---------- | --------------------------------------------------------------------------------- |
-| `backend`  | `uv run pytest` in `backend/` — the HTTP-boundary API tests.                      |
+| `backend`  | `uv run pytest` in `backend/` — the HTTP-boundary API tests, including the         |
+|            | integrated acceptance journey (issue #28): the real File, Markdown, and Task      |
+|            | plugins over one shared root.                                                      |
 | `frontend` | `npm ci`, `npm run type-check`, and `npm run test` (Vitest) in `frontend/`.       |
 | `browser`  | `npm run test:e2e` — the Playwright Chromium browse suite against the live stack. |
 
