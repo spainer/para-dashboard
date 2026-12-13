@@ -237,8 +237,8 @@ class _AbsentContext:
         return None
 
 
-class TaskProvider:
-    """One deterministic Task Provider instance over the fixed export."""
+class DemoTaskProvider:
+    """One deterministic demo Task Provider instance over the fixed export."""
 
     def __init__(self) -> None:
         self.closed = False
@@ -285,7 +285,7 @@ class TaskProvider:
 
 async def factory(
     *, settings: dict[str, object], credentials: dict[str, object]
-) -> TaskProvider:
+) -> DemoTaskProvider:
     """The registered Provider factory (contract: "Registration and lifecycle").
 
     The plugin serves the fixed export and takes no configuration: a record
@@ -296,4 +296,4 @@ async def factory(
             "task provider: the plugin takes no configuration; settings and "
             "credentials must both be empty"
         )
-    return TaskProvider()
+    return DemoTaskProvider()
