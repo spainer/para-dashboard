@@ -5,6 +5,7 @@ import UApp from '@nuxt/ui/components/App.vue'
 import UButton from '@nuxt/ui/components/Button.vue'
 
 import EntityContents from './EntityContents.vue'
+import ProviderRetryList from './ProviderRetryList.vue'
 import {
   CATEGORIES,
   listEndStatus,
@@ -12,10 +13,10 @@ import {
   readEntityStream,
   type Category,
   type EntityStream,
-  type ProviderResult,
 } from './stream'
 import { mergeEntities, type CategoryBranch, type MergedEntity } from './merge'
 import { problemMessage } from './problem'
+import { useProviderRetry } from './providerRetry'
 
 type LoadState =
   | { phase: 'loading' }
@@ -31,10 +32,33 @@ type LoadState =
 
 const state = ref<LoadState>({ phase: 'loading' })
 
-/** Per-Provider retry progress and scoped errors, keyed by Provider ID.
- * Kept beside ``state`` because progressive snapshots replace it wholesale. */
-const retrying = ref<Record<string, boolean>>({})
-const retryErrors = ref<Record<string, string>>({})
+/** Per-Provider retry (issue #27): re-read one Provider on its own
+ * (``?providerId=``) and replace its slot in the results, leaving every
+ * other contribution visible. The shared composable owns the retry state
+ * and the merge; this view supplies the retry URL, the reader, the
+ * end-status derivation, and how the merged stream lands back in
+ * ``state``. */
+const {
+  retryState,
+  retryableProviders,
+  retryProvider,
+  reset,
+} = useProviderRetry<EntityStream>({
+  current: () =>
+    state.value.phase === 'ready' ? state.value.stream : undefined,
+  url: (providerId) =>
+    `/api/v1/entities?providerId=${encodeURIComponent(providerId)}`,
+  read: readEntityStream,
+  deriveEnd: listEndStatus,
+  apply: (stream) => {
+    state.value = {
+      phase: 'ready',
+      stream,
+      branches: mergeEntities(stream.results),
+      reading: false,
+    }
+  },
+})
 
 /** The entity whose contents view is open, if any (issue #23). */
 interface Selection {
@@ -166,8 +190,7 @@ const FALLBACK_COLOR = '#9ca3af'
  */
 async function load(): Promise<void> {
   state.value = { phase: 'loading' }
-  retrying.value = {}
-  retryErrors.value = {}
+  reset()
   try {
     const response = await fetch('/api/v1/entities')
     if (!response.ok) {
@@ -193,107 +216,6 @@ async function load(): Promise<void> {
       phase: 'failed',
       message: error instanceof Error ? error.message : String(error),
     }
-  }
-}
-
-/** Providers whose contribution is missing or degraded: partial, failed,
- * or absent from the results entirely. ``success`` is never retryable. */
-const retryableProviders = computed(() => {
-  const current = state.value
-  if (current.phase !== 'ready') {
-    return []
-  }
-  return current.stream.providers.filter((provider) => {
-    const result = current.stream.results.find(
-      (entry) => entry.providerId === provider.id,
-    )
-    return (
-      result === undefined ||
-      result.status === 'partial' ||
-      result.status === 'failed'
-    )
-  })
-})
-
-/**
- * Re-read one Provider on its own (``?providerId=``) and replace its slot
- * in the results, leaving every other contribution visible. A retry that
- * fails keeps the previous result and reports a scoped error; a retry
- * whose stream carries no line for the Provider drops the stale slot
- * instead of restoring stale data.
- */
-async function retryProvider(providerId: string): Promise<void> {
-  if (state.value.phase !== 'ready' || retrying.value[providerId] === true) {
-    return
-  }
-  retrying.value = { ...retrying.value, [providerId]: true }
-  try {
-    const response = await fetch(
-      `/api/v1/entities?providerId=${encodeURIComponent(providerId)}`,
-    )
-    if (!response.ok) {
-      throw new Error(problemMessage(await response.text(), response.status))
-    }
-    const stream = await readEntityStream(response)
-    applyRetry(
-      providerId,
-      stream.results.find((entry) => entry.providerId === providerId),
-    )
-  } catch (error) {
-    retryErrors.value = {
-      ...retryErrors.value,
-      [providerId]: `Retry failed: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    }
-  } finally {
-    const pending = { ...retrying.value }
-    delete pending[providerId]
-    retrying.value = pending
-  }
-}
-
-/** Merge one retry outcome into the current results, in place. */
-function applyRetry(
-  providerId: string,
-  retry: ProviderResult | undefined,
-): void {
-  if (state.value.phase !== 'ready') {
-    return
-  }
-  const current = state.value.stream
-  const results = [...current.results]
-  const index = results.findIndex((entry) => entry.providerId === providerId)
-  if (retry !== undefined) {
-    if (index === -1) {
-      results.push(retry)
-    } else {
-      results[index] = retry
-    }
-  } else if (index !== -1) {
-    // The retry stream had no line for this Provider: drop the stale slot
-    // rather than restoring stale data.
-    results.splice(index, 1)
-  }
-  // An interrupted stream never sent its end line. Once every Provider the
-  // start line announced has a result, the end status can be derived from
-  // the merged results — otherwise the stream stays interrupted. A complete
-  // stream re-derives its end status so a retry can clear a stale one.
-  const covered = current.providers.every((provider) =>
-    results.some((entry) => entry.providerId === provider.id),
-  )
-  const errors = { ...retryErrors.value }
-  delete errors[providerId]
-  retryErrors.value = errors
-  state.value = {
-    phase: 'ready',
-    stream: {
-      providers: current.providers,
-      results,
-      end: covered ? { status: listEndStatus(results) } : current.end,
-    },
-    branches: mergeEntities(results),
-    reading: false,
   }
 }
 
@@ -405,33 +327,12 @@ const problemDescription = computed(() => {
 
           <!-- Per-Provider retry (issue #27): replace one Provider's
                contribution without re-reading the others. -->
-          <div
-            v-if="!state.reading && retryableProviders.length > 0"
-            class="flex flex-col gap-1.5"
-          >
-            <div
-              v-for="provider in retryableProviders"
-              :key="provider.id"
-              class="flex flex-wrap items-center gap-2 text-sm"
-            >
-              <span class="font-medium">{{ provider.displayName }}</span>
-              <UButton
-                size="xs"
-                variant="outline"
-                :aria-label="`Retry ${provider.displayName}`"
-                :disabled="retrying[provider.id] === true"
-                @click="retryProvider(provider.id)"
-              >
-                {{ retrying[provider.id] === true ? 'Retrying…' : 'Retry' }}
-              </UButton>
-              <span
-                v-if="retryErrors[provider.id] !== undefined"
-                class="text-red-600"
-              >
-                {{ retryErrors[provider.id] }}
-              </span>
-            </div>
-          </div>
+          <ProviderRetryList
+            v-if="!state.reading"
+            :providers="retryableProviders"
+            :retry-state="retryState"
+            @retry="retryProvider"
+          />
 
           <!-- The Provider legend explains the contributor dots below. -->
           <div

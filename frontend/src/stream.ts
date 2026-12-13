@@ -630,7 +630,7 @@ export function parseContentsStream(text: string): ContentsStream {
 // --------------------------------------------------------------------------
 
 /** The part of ``fetch``'s Response the progressive readers use. */
-interface StreamResponse {
+export interface StreamResponse {
   body?: ReadableStream<Uint8Array> | null
   text: () => Promise<string>
 }
