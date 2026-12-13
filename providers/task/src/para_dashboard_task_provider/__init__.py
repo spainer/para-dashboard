@@ -1,4 +1,4 @@
-"""Bundled Task provider plugin for the PARA dashboard (issue #26).
+"""Test Task provider plugin for the PARA dashboard (issue #26).
 
 An independently packaged plugin (its own distribution, registered in the
 ``para_dashboard.providers`` entry-point group under the key ``task``) that
@@ -188,18 +188,20 @@ def _build_task_lists() -> tuple[TaskList, ...]:
     appearance, each keeping the source order of its items (the contract:
     preserve the Provider order of tasks and subtasks). An unmapped item and
     its whole subtree are skipped."""
-    order: list[tuple[tuple[str, str], str]] = []
-    collected: dict[tuple[tuple[str, str], str], list[Task]] = {}
+    order: list[_Destination] = []
+    collected: dict[_Destination, list[Task]] = {}
     for item in _EXPORT:
         destination = item.destination
         if destination is None:
             continue
-        key = (destination.entity, destination.task_list)
-        if key not in collected:
-            collected[key] = []
-            order.append(key)
-        collected[key].append(_to_task(item, destination.task_list))
-    return tuple(TaskList(name=key[1], tasks=tuple(collected[key])) for key in order)
+        if destination not in collected:
+            collected[destination] = []
+            order.append(destination)
+        collected[destination].append(_to_task(item, destination.task_list))
+    return tuple(
+        TaskList(name=destination.task_list, tasks=tuple(collected[destination]))
+        for destination in order
+    )
 
 
 def _is_mapped(entity: tuple[str, str]) -> bool:
@@ -226,7 +228,9 @@ class _AbsentContext:
 
     Files are an unsupported content kind for this plugin (the contract:
     direct reads of an unsupported kind report absence): entering the context
-    confirms absence by yielding ``None``."""
+    confirms absence by yielding ``None``. No path shape is validated: unlike
+    the Markdown plugin, this plugin never consumes a path, so there is no
+    path contract to enforce here."""
 
     async def __aenter__(self) -> FileDownload | None:
         return None

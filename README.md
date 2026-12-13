@@ -18,7 +18,7 @@ at startup); with it unset the dashboard legitimately streams a start line
 with no Providers and an end line with `success`. The bundled File provider
 plugin (issue #24) serves regular files from a PARA folder tree; the bundled
 Markdown provider plugin (issue #25) serves folder-backed Markdown notes the
-same way; the bundled Task provider plugin (issue #26) serves a
+same way; the test Task provider plugin (issue #26) serves a
 deterministic non-PARA task export explicitly mapped onto `Projects/travel`.
 Undocumented `/api/v1` paths return the documented `route_not_found` problem
 404.
@@ -391,7 +391,7 @@ Layout and failure rules:
 
 ### Task provider plugin
 
-`providers/task` is the bundled Task provider plugin (issue #26): the same
+`providers/task` is the test Task provider plugin (issue #26): the same
 independently packaged plugin shape as the sample, registered under the
 entry-point name `task`. The dashboard knows no plugins: it discovers this
 one through the entry point like any other. It simulates a non-PARA Source

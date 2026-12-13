@@ -1,4 +1,4 @@
-"""Tests for the bundled Task provider plugin (issue #26, ``providers/task``).
+"""Tests for the Task provider plugin (issue #26, ``providers/task``).
 
 Like the File and Markdown provider tests, these drive ``create_app()``
 through real HTTP with the real Task plugin installed through its entry
@@ -395,16 +395,24 @@ def test_direct_reads_of_unsupported_kinds_report_absence(
 # --------------------------------------------------------------------------
 
 
-def test_a_record_with_settings_fails_activation_in_isolation(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "configuration",
+    [
+        {"settings": {"unexpected": True}},
+        {"credentials": {"token": "demo-token"}},
+    ],
+    ids=["settings", "credentials"],
+)
+def test_a_record_with_configuration_fails_activation_in_isolation(
+    monkeypatch: pytest.MonkeyPatch, configuration: dict[str, object]
 ) -> None:
     """The plugin serves fixed data and its factory validates the record's
-    configuration: a record carrying settings (or credentials) makes the
+    configuration: a record carrying settings or credentials makes the
     Provider unavailable — isolated from any other Provider — instead of
     silently ignoring the configuration."""
     app = _app(
         monkeypatch,
-        _record(settings={"unexpected": True}),
+        _record(**configuration),
         _record(id="other", displayName="Other"),
     )
     with TestClient(app) as client:
@@ -422,7 +430,7 @@ def test_a_record_with_settings_fails_activation_in_isolation(
     assert failed["status"] == "failed"
     assert failed["errors"][0]["code"] == "provider_unavailable"
 
-    # The second record (no settings) activates normally: the failure stays
+    # The second record (no configuration) activates normally: the failure stays
     # scoped to the affected Provider.
     healthy = _result(lines, "other")
     assert healthy["status"] == "success"
