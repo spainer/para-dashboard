@@ -75,6 +75,18 @@ export default defineConfig({
     ),
     // Vite, gated through the proxy: the suite only starts once the
     // documented browser-to-API route answers end to end.
-    service('npm run dev', '.', 'http://localhost:5173/api/v1/entities'),
+    //
+    // --bypass-lock: Playwright stops the web server with SIGTERM, which
+    // `vite dev` does not handle (it releases its process lock on exit and
+    // SIGINT only) — without the flag every run would leave a stale lock
+    // whose PID lingers as an unreaped zombie that Vite's liveness check
+    // still counts as alive, blocking the next start. The safety the lock
+    // adds here is already covered by `strictPort` in vite.config.ts: an
+    // occupied 5173 fails this run instead of testing a stranger.
+    service(
+      'npm run dev -- --bypass-lock',
+      '.',
+      'http://localhost:5173/api/v1/entities',
+    ),
   ],
 })
