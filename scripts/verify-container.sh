@@ -257,10 +257,12 @@ build_python() {
   rm -rf "$VENV_DIR"
   # --python mirrors the image's interpreter (python:3.14-slim-bookworm);
   # backend/.python-version pins the same, but pinning here keeps the native
-  # build honest even if that file drifts.
+  # build honest even if that file drifts. --frozen mirrors the Dockerfile:
+  # install strictly from the committed lock, never re-resolve — a stale
+  # lock fails here instead of diverging from what the image builds.
   UV_PROJECT_ENVIRONMENT="$VENV_DIR" \
     uv sync --project "$REPO_ROOT/backend" --python "$PYTHON_PIN" \
-      --no-dev --no-editable
+      --no-dev --no-editable --frozen
   uv pip install --python "$VENV_DIR/bin/python" \
     "$REPO_ROOT/providers/file" \
     "$REPO_ROOT/providers/markdown"

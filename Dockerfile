@@ -44,7 +44,14 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv
 # test-only and stays out of the image; the plugins register through the
 # para_dashboard.providers entry-point group exactly as a deployment loads
 # them.
-RUN uv sync --project backend --no-dev --no-editable \
+# --frozen: install strictly from the committed uv.lock. Without it, uv's
+# lock validation reads every editable path source in backend's
+# [tool.uv.sources] — including the dev-only providers this stage
+# deliberately leaves out of the build context (providers/sample,
+# providers/task) — and fails on the first missing one. The lock is the
+# image's source of truth regardless; keep it committed in sync with
+# backend/pyproject.toml.
+RUN uv sync --project backend --no-dev --no-editable --frozen \
     && uv pip install --python /opt/venv/bin/python \
         providers/file \
         providers/markdown
