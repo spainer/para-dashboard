@@ -613,9 +613,7 @@ run when any check fails. Three jobs run in parallel:
 
 | Job        | Checks                                                                            |
 | ---------- | --------------------------------------------------------------------------------- |
-| `backend`  | `uv run pytest` in `backend/` — the HTTP-boundary API tests, including the         |
-|            | integrated acceptance journey (issue #28): the real File, Markdown, and Task      |
-|            | plugins over one shared root.                                                      |
+| `backend`  | `uv run pytest` in `backend/` — the HTTP-boundary API tests, including the integrated acceptance journey (issue #28): the real File, Markdown, and Task plugins over one shared root. |
 | `frontend` | `npm ci`, `npm run type-check`, and `npm run test` (Vitest) in `frontend/`.       |
 | `browser`  | `npm run test:e2e` — the Playwright Chromium browse suite against the live stack. |
 

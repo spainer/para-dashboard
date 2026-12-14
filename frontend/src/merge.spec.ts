@@ -50,6 +50,26 @@ describe('mergeEntities', () => {
     expect(travel.name).toBe('Travel')
   })
 
+  it('merges three Provider listings of the journey entity into one row', () => {
+    // The acceptance journey (backend/tests/test_acceptance_journey.py):
+    // the File and Markdown plugins list the "Travel" directory, the Task
+    // plugin maps onto "travel" — the same logical entity from three
+    // Providers. "files" is the lowest ID by code point, so its spelling
+    // supplies the merged display name.
+    const branches = mergeEntities([
+      result('files', [entity('projects', 'travel', 'Travel')]),
+      result('notes', [entity('projects', 'travel', 'Travel')]),
+      result('tasks', [entity('projects', 'travel', 'travel')]),
+    ])
+
+    const projects = branches.find((branch) => branch.category === 'projects')
+    expect(projects?.entities).toHaveLength(1)
+    const [travel] = projects!.entities
+    expect(travel.entityRef).toBe('travel')
+    expect(travel.name).toBe('Travel')
+    expect(travel.contributors).toEqual(['files', 'notes', 'tasks'])
+  })
+
   it('takes the display name from the lowest Provider ID, not the stream order', () => {
     const branches = mergeEntities([
       result('zeta', [entity('areas', 'health', 'Health (Zeta)')]),

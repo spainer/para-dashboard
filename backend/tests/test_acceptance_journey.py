@@ -24,6 +24,11 @@ The three tests walk the journey the acceptance criteria name:
    partial result with the successful section preserved, then recover the
    failed Providers with a targeted ``providerId`` retry.
 
+The numbers name the tests, not the criteria: criterion 1 is the first
+test, criterion 2 spans the second and third (the criterion pairs the reads
+with the retry), and criterion 3 is the existing hermetic acceptance named
+below.
+
 The standalone HTTP acceptance from #8 (``test_v1_api.py`` and the route
 suites) and the Provider contract acceptance from #15
 (``test_provider_contract.py`` and the per-plugin suites) run in the same
@@ -66,7 +71,9 @@ def _minimal_pdf(text: str) -> bytes:
     Mirrors the sample Provider's builder: a catalog, a pages tree, one page,
     a content stream drawing the text, and a base-14 Helvetica font, with the
     xref offsets computed from the assembled bytes — never hard-coded — so
-    the fixture PDF opens in any viewer.
+    the fixture PDF opens in any viewer. The builder stays a test-local copy
+    instead of an import: plugins are loaded through their entry points,
+    never imported by the tests, and the sample Provider's copy is private.
     """
     stream = f"BT /F1 18 Tf 72 720 Td ({text}) Tj ET".encode("ascii")
     objects = (
@@ -111,22 +118,13 @@ def _write(path: Path, content: bytes = b"content\n") -> Path:
     return path
 
 
-def _file_record(record_id: str, root: Path) -> dict[str, Any]:
-    """One deployment record for the File plugin over ``root``."""
+def _record(record_id: str, plugin: str, root: Path) -> dict[str, Any]:
+    """One deployment record for the File or Markdown plugin over ``root``:
+    the only configuration either plugin needs."""
     return {
         "id": record_id,
         "displayName": record_id.title(),
-        "plugin": "file",
-        "settings": {"root": str(root)},
-    }
-
-
-def _markdown_record(record_id: str, root: Path) -> dict[str, Any]:
-    """One deployment record for the Markdown plugin over ``root``."""
-    return {
-        "id": record_id,
-        "displayName": record_id.title(),
-        "plugin": "markdown",
+        "plugin": plugin,
         "settings": {"root": str(root)},
     }
 
@@ -163,6 +161,8 @@ def _result(lines: list[dict[str, Any]], provider_id: str) -> dict[str, Any]:
 
 
 def _entity_pairs(result: dict[str, Any]) -> set[tuple[str, str]]:
+    """The logical entity addresses a result line lists, as
+    ``(category, entityRef)`` pairs."""
     return {(entity["category"], entity["entityRef"]) for entity in result["entities"]}
 
 
@@ -199,8 +199,8 @@ def journey(
     app and the root (the journey renames the root to inject a failure)."""
     app = _app(
         monkeypatch,
-        _file_record("files", shared_root),
-        _markdown_record("notes", shared_root),
+        _record("files", "file", shared_root),
+        _record("notes", "markdown", shared_root),
         _task_record("tasks"),
     )
     return app, shared_root
@@ -226,7 +226,8 @@ def test_one_merged_entity_with_grouped_results_and_shared_root_overlap(
 
     # One merged entity: every Provider reports exactly the one logical
     # entity, so the frontend's (category, entityRef) merge collapses the
-    # three listings into a single row.
+    # three listings into a single row. The merge rule itself is observed
+    # against this exact wire shape in frontend/src/merge.spec.ts.
     for provider_id in ("files", "notes", "tasks"):
         result = _result(entity_lines, provider_id)
         assert result["status"] == "success", provider_id
@@ -263,10 +264,11 @@ def test_one_merged_entity_with_grouped_results_and_shared_root_overlap(
 def test_opens_the_note_downloads_the_pdf_and_orders_the_nested_tasks(
     journey: tuple[Litestar, Path],
 ) -> None:
-    """Opening the note serves its exact UTF-8 source; downloading the nested
-    PDF serves its exact bytes as an attachment; and the Task plugin's lists
-    arrive ordered and nested, with independent statuses, calendar due dates,
-    and the optional Source App link exactly where the Provider reported it."""
+    """Opening the note serves its exact UTF-8 source and the empty note a
+    valid empty body; downloading the nested PDF serves its exact bytes as an
+    attachment; and the Task plugin's lists arrive ordered and nested, with
+    independent statuses, calendar due dates, and the optional Source App
+    link exactly where the Provider reported it."""
     app, _root = journey
     with TestClient(app) as client:
         contents_lines = _stream(client, "/api/v1/projects/travel")
@@ -280,6 +282,12 @@ def test_opens_the_note_downloads_the_pdf_and_orders_the_nested_tasks(
             if note["relativePath"] == "Notes/travel-plan.md"
         )
         note_response = client.get(plan["bodyUrl"])
+        empty = next(
+            note
+            for note in notes["notes"]
+            if note["relativePath"] == "Notes/empty.md"
+        )
+        empty_response = client.get(empty["bodyUrl"])
         pdf = next(
             item
             for item in files["files"]
@@ -292,6 +300,11 @@ def test_opens_the_note_downloads_the_pdf_and_orders_the_nested_tasks(
     assert note_response.status_code == 200
     assert note_response.headers["cache-control"] == "no-store"
     assert note_response.json() == {"markdown": NOTE_SOURCE}
+
+    # Explicit emptiness: the empty note is a valid empty body, not an
+    # absence — the same distinction the contents view renders.
+    assert empty_response.status_code == 200
+    assert empty_response.json() == {"markdown": ""}
 
     # Download the PDF: the exact bytes as an attachment with the guessed
     # media type and the known size; a genuinely valid PDF, not placeholder.
