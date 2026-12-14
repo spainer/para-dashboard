@@ -319,12 +319,12 @@ verify_package_public() {
         return 0
         ;;
       private | internal)
-        die "the GHCR package ${IMAGE_PATH} is ${visibility}; the release contract publishes a public package. Change it once: https://github.com/repos/${IMAGE_PATH}/packages/container/${pkg_name}/settings -> Change visibility -> Public, then rerun this release."
+        die "the GHCR package ${IMAGE_PATH} is ${visibility}; the release contract publishes a public package. GitHub has no API for this — change it once in the UI: https://github.com/${IMAGE_PATH}/packages -> open ${pkg_name} -> gear icon -> Danger Zone -> Change visibility -> Public, then rerun this release."
         ;;
     esac
     sleep 5
   done
-  die "the GHCR package ${IMAGE_PATH} did not appear in the repository's package list after publication — check https://github.com/repos/${IMAGE_PATH}/packages"
+  die "the GHCR package ${IMAGE_PATH} did not appear in the repository's package list after publication — check https://github.com/${IMAGE_PATH}/packages"
 }
 
 # update_latest_alias — point `latest` at the numerically highest published
