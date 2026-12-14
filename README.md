@@ -31,6 +31,8 @@ Undocumented `/api/v1` paths return the documented `route_not_found` problem
 | `backend/`   | Litestar app, uv-managed, package `para_dashboard`     |
 | `frontend/`  | Vue 3 + Nuxt UI + Vite app                             |
 | `providers/` | Independently packaged Provider plugins (sample, file, markdown, task) |
+| `Dockerfile` | One private ARM64 container: SPA + API + bundled plugins on one port |
+| `scripts/`   | `verify-container.sh` — native verification of the container build |
 | `docs/`      | REST contract (`openapi.yaml`), agent and domain docs  |
 | `.github/`   | CI push checks: pytest, Vitest, Playwright             |
 
@@ -604,6 +606,115 @@ the dashboard can be verified three ways:
      ```bash
      ss -ltn | grep -E ':(5173|8000)'   # no output
      ```
+
+## Run as one private container
+
+The `Dockerfile` at the repository root builds one linux/arm64 image for the
+dashboard (issue #29, parent spec #17): the built frontend, the Litestar
+backend, and the bundled File and Markdown provider plugins — one image, one
+port. The app serves the built SPA and the versioned API together
+(`PARA_WEB_DIST` is baked into the image), so app and API are same-origin by
+construction; the Task provider is test-only and stays out of the image.
+
+```bash
+docker build --platform linux/arm64 -t para-dashboard:local .
+```
+
+### Private network access
+
+The container listens on port 8000 and carries no credentials of its own.
+Run it behind the owner's private same-origin reverse proxy on a trusted
+network (for example WireGuard), and never expose the app port directly or
+to the public internet: publish it on the Docker host's loopback so the
+proxy is the only way in, and let the proxy own TLS.
+
+Because one port serves both the SPA and the API, the proxy forwards
+everything to the container — unlike the development fallback mode there is
+no `/api` split. (The app itself still keeps the exact `/api` and `/api/*`
+prefixes for the API and everything else for the SPA, so unknown API paths
+keep returning the documented problem 404.)
+
+Caddy (`Caddyfile`):
+
+```caddyfile
+dashboard.example {
+    reverse_proxy 127.0.0.1:8123
+}
+```
+
+nginx:
+
+```nginx
+server {
+    listen 80;
+    server_name dashboard.example;
+
+    # One upstream: the container serves the SPA and the API on one port.
+    location / {
+        proxy_pass http://127.0.0.1:8123;
+        proxy_buffering off;  # NDJSON responses stream line by line
+    }
+}
+```
+
+### Runtime secrets
+
+Provider configuration is deployment configuration, read once at startup —
+the same two variables as [Provider configuration](#provider-configuration):
+`PARA_PROVIDERS` (the JSON record list; unset runs with no Providers) and
+`PARA_PROVIDER_TIMEOUT_SECONDS`. Malformed configuration fails startup, so a
+broken deployment never serves traffic. The bundled File and Markdown
+plugins need no credentials; a plugin that does takes them in its record's
+`credentials`, and the dashboard never logs or serves them.
+
+Keep the configuration in an env file on the host — never baked into the
+image, never committed — and pass it at runtime:
+
+```bash
+docker run -d --name para-dashboard \
+    -p 127.0.0.1:8123:8000 \
+    --env-file para.env \
+    -v /srv/para:/srv/para:ro \
+    para-dashboard:local
+```
+
+with `para.env` (mode `600`, on the host only):
+
+```text
+PARA_PROVIDERS=[{"id":"files","displayName":"Files","plugin":"file","settings":{"root":"/srv/para"}}]
+```
+
+### Read-only PARA mounts
+
+Mount the PARA tree read-only — the `:ro` flag keeps every plugin code path
+from writing to the source, and the container's non-root user (UID `10001`)
+has no write path either. The File provider's `root` setting points at the
+mount point, as above. The host directory must be readable by UID `10001`
+(or world-readable) for the container to serve it.
+
+### Verify the container build natively
+
+`scripts/verify-container.sh` replicates the Dockerfile's build steps on the
+host — the native linux/arm64 candidate, no container runtime required — and
+verifies the issue #29 acceptance criteria: the app with no active Providers
+(the startup default) serving SPA and API on one port with the documented
+API 404s, then a File fixture read from a write-protected tree — byte-exact
+downloads, the tree untouched. A real `:ro` bind mount needs privileges
+unavailable in unprivileged environments, so the script write-protects the
+fixture instead; the container enforces the same property with the mount's
+`ro` flag.
+
+```bash
+./scripts/verify-container.sh          # full native verification (build + checks)
+./scripts/verify-container.sh --url http://127.0.0.1:8123   # smoke a running one
+```
+
+The full run builds the frontend and a throwaway Python environment (it
+never touches the development `backend/.venv`), starts the app twice — once
+with no Providers, once with the File plugin over the fixture — and reports
+every check; any failure exits nonzero. The `--url` run executes the same
+zero-Provider HTTP checks against an already-running dashboard: the smoke
+test the release workflow (issue #30) runs against the built image.
 
 ## Continuous integration
 

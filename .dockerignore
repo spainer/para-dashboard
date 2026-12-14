@@ -1,0 +1,15 @@
+# Keep the build context small and platform-clean: the image builds its own
+# node_modules and Python environment (see the Dockerfile stages). Local
+# build output, caches and VCS data never enter the context.
+.git
+.github
+**/node_modules
+frontend/dist
+backend/.venv
+backend/.container-venv
+**/__pycache__
+**/.pytest_cache
+frontend/test-results
+frontend/playwright-report
+frontend/auto-imports.d.ts
+frontend/components.d.ts

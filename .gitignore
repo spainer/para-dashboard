@@ -1,5 +1,7 @@
 # Python (backend)
 backend/.venv/
+# Throwaway environment for the native container verification
+backend/.container-venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
