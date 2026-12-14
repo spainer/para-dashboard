@@ -157,7 +157,9 @@ recorded_revision() {
   PUBLISHED_DIGEST="$DIGEST"
   config_digest="$(jq -r '.config.digest // empty' "$MANIFEST_FILE")"
   [ -n "$config_digest" ] || die "the manifest for '$1' carries no image config — an unexpected registry shape"
-  config_json="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" \
+  # GHCR answers blob reads with a 307 redirect to its blob storage; without
+  # -L the body is empty and the revision label reads as ''.
+  config_json="$(curl -fsSL -H "Authorization: Bearer ${TOKEN}" \
     "${REGISTRY_BASE}/blobs/${config_digest}")" \
     || die "the registry config blob read for '$1' failed"
   RECORDED_REVISION="$(printf '%s' "$config_json" | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty')"
@@ -176,7 +178,7 @@ revision_of_tag() {
   fi
   config_digest="$(jq -r '.config.digest // empty' "$MANIFEST_FILE")"
   [ -n "$config_digest" ] || return 0
-  config_json="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" \
+  config_json="$(curl -fsSL -H "Authorization: Bearer ${TOKEN}" \
     "${REGISTRY_BASE}/blobs/${config_digest}" 2>/dev/null)" || return 0
   printf '%s' "$config_json" | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty'
 }
