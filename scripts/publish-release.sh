@@ -1,0 +1,336 @@
+#!/usr/bin/env bash
+#
+# publish-release.sh — publish one tested release image to GHCR (issue #30).
+#
+#   scripts/publish-release.sh    (env-driven; no arguments)
+#
+# Called by the release workflow (.github/workflows/release.yml) after the
+# full checks pass, on the native linux/arm64 runner. It owns the
+# publication contract of the #12 resolution:
+#
+# - Build, smoke, and publish the tested image: the linux/arm64 candidate
+#   is built with the source revision recorded as an OCI label,
+#   smoke-tested with scripts/smoke-image.sh, and pushed under the exact
+#   tag — the tested image, never rebuilt for publication.
+# - Immutable version tags: if the tag already exists in the registry, its
+#   recorded revision must match the revision this run publishes; a
+#   mismatch fails the run, a match reuses the published image (no
+#   rebuild, no re-push) — so a rerun can repair a failed `latest` update
+#   without replacing the version image.
+# - The `latest` alias: after publication (or reuse), `latest` is pointed
+#   at the digest of the numerically highest published stable version —
+#   on every run, including repairs and backports, and never backwards.
+#
+# Environment (all required):
+#   RELEASE_TAG        the canonical tag to publish, e.g. v1.2.3
+#   RELEASE_IMAGE      the GHCR repository, e.g. ghcr.io/spainer/para-dashboard
+#   RELEASE_REVISION   the commit the tag points at (the full SHA)
+#   RELEASE_TOKEN      a token with write access to RELEASE_IMAGE
+#   RELEASE_ACTOR      the registry login user (any nonempty value works
+#                      with a valid token; the workflow passes github.actor)
+#
+# Requirements: docker (with the buildx plugin), curl, jq. The build runs
+# for linux/arm64 regardless of host architecture; on a non-ARM64 host the
+# build and smoke run under emulation (the workflow's runner is native).
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+GHCR_HOST="ghcr.io"
+# The canonical stable tag form (issue #12): vMAJOR.MINOR.PATCH, each
+# component a nonnegative decimal integer with no leading zeros except
+# zero itself. The workflow's validate job applies the same rule before
+# this script runs; the alias step below filters the registry's tags with
+# it, so only canonical stable versions can ever become `latest`.
+CANONICAL_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+# The manifest types the registry may serve (the image is a single-platform
+# manifest; the list types cover index/manifest-list shapes defensively).
+MANIFEST_ACCEPT='application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json'
+
+CANDIDATE="para-dashboard:candidate"
+
+TOKEN=""
+IMAGE_PATH=""
+REGISTRY_BASE=""
+SOURCE_URL=""
+DIGEST=""
+MANIFEST_EXISTS=0
+RECORDED_REVISION=""
+PUBLISHED_DIGEST=""
+REUSE=0
+TMP_DIR=""
+MANIFEST_FILE=""
+
+die() { printf 'publish-release: %s\n' "$1" >&2; exit 1; }
+
+# is_canonical_tag TAG — exit 0 when TAG has the canonical stable form.
+is_canonical_tag() {
+  [ $# -eq 1 ] || return 1
+  printf '%s' "$1" | grep -qE "$CANONICAL_TAG_RE"
+}
+
+# highest_stable_tag — stdin: one tag per line; stdout: the numerically
+# highest canonical stable tag (v-prefixed), empty when there is none.
+# Numeric order per component: v1.10.0 outranks v1.9.0; a backport or a
+# rerun can never surface a lower version as the highest.
+highest_stable_tag() {
+  local version
+  # grep exits 1 when nothing matches; under pipefail that would abort the
+  # caller — the empty case is handled by the [ -n ] check below.
+  version="$(
+    { grep -E "$CANONICAL_TAG_RE" || true; } |
+      sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1
+  )"
+  if [ -n "$version" ]; then
+    printf 'v%s\n' "$version"
+  fi
+  return 0
+}
+
+# ---- Preflight ---------------------------------------------------------------------
+
+preflight() {
+  local var
+  for var in RELEASE_TAG RELEASE_IMAGE RELEASE_REVISION RELEASE_TOKEN RELEASE_ACTOR; do
+    [ -n "${!var:-}" ] || die "${var} must be set (the release workflow provides all of them)"
+  done
+  is_canonical_tag "$RELEASE_TAG" \
+    || die "RELEASE_TAG '${RELEASE_TAG}' is not a canonical stable tag (vMAJOR.MINOR.PATCH)"
+  case "$RELEASE_IMAGE" in
+    ghcr.io/*/*) ;;
+    *) die "RELEASE_IMAGE must be a GHCR repository (ghcr.io/owner/name), got '${RELEASE_IMAGE}'" ;;
+  esac
+  # GHCR repository paths are lowercase; normalize so the registry reads
+  # and the docker references always address the same package.
+  RELEASE_IMAGE="$(printf '%s' "$RELEASE_IMAGE" | tr '[:upper:]' '[:lower:]')"
+  IMAGE_PATH="${RELEASE_IMAGE#ghcr.io/}"
+  REGISTRY_BASE="https://${GHCR_HOST}/v2/${IMAGE_PATH}"
+  SOURCE_URL="https://github.com/${IMAGE_PATH}"
+
+  command -v docker >/dev/null 2>&1 || die "docker is required"
+  command -v curl >/dev/null 2>&1 || die "curl is required"
+  command -v jq >/dev/null 2>&1 || die "jq is required"
+
+  local arch
+  arch="$(uname -m)"
+  case "$arch" in
+    aarch64 | arm64) printf 'Architecture %s: building the native linux/arm64 candidate.\n' "$arch" ;;
+    *) printf 'WARNING: architecture %s — the build and smoke run under emulation; the release workflow builds on the native linux/arm64 runner (issue #30).\n' "$arch" >&2 ;;
+  esac
+}
+
+# ---- Registry reads ----------------------------------------------------------------
+
+# fetch_token — authenticate against GHCR's token service; TOKEN gets a
+# pull+push token for the image repository.
+fetch_token() {
+  local resp
+  resp="$(curl -fsS -u "${RELEASE_ACTOR}:${RELEASE_TOKEN}" \
+    "https://${GHCR_HOST}/token?service=${GHCR_HOST}&scope=repository:${IMAGE_PATH}:pull,push")" \
+    || die "could not obtain a registry token for ${IMAGE_PATH} (check RELEASE_TOKEN)"
+  TOKEN="$(printf '%s' "$resp" | jq -r '.token // .access_token // empty' || true)"
+  [ -n "$TOKEN" ] || die "the registry token response carried no token"
+}
+
+# manifest_of REF — fetch a manifest by tag or digest: the body lands in
+# $MANIFEST_FILE, $DIGEST takes the Docker-Content-Digest, and
+# $MANIFEST_EXISTS says whether the reference exists. Returns 1 when the
+# reference does not exist (404); dies on transport or HTTP failures.
+manifest_of() {
+  local ref="$1" hdrs status
+  MANIFEST_EXISTS=0
+  hdrs="$(mktemp)"
+  status="$(curl -sS -o "$MANIFEST_FILE" -D "$hdrs" -w '%{http_code}' \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "Accept: ${MANIFEST_ACCEPT}" \
+    "${REGISTRY_BASE}/manifests/${ref}")" \
+    || { rm -f "$hdrs"; die "the registry manifest read for '${ref}' failed"; }
+  DIGEST="$(sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*//p' "$hdrs" | tr -d '\r' | head -1)"
+  rm -f "$hdrs"
+  case "$status" in
+    200) MANIFEST_EXISTS=1 ;;
+    404) return 1 ;;
+    *) die "the registry manifest read for '${ref}' returned HTTP ${status}" ;;
+  esac
+}
+
+# recorded_revision REF — $RECORDED_REVISION takes the manifest's image
+# config org.opencontainers.image.revision label; empty when the manifest
+# is missing or records no revision. $PUBLISHED_DIGEST takes the manifest
+# digest when the manifest exists.
+recorded_revision() {
+  local config_digest config_json
+  RECORDED_REVISION=""
+  PUBLISHED_DIGEST=""
+  if ! manifest_of "$1"; then
+    return 0
+  fi
+  PUBLISHED_DIGEST="$DIGEST"
+  config_digest="$(jq -r '.config.digest // empty' "$MANIFEST_FILE")"
+  [ -n "$config_digest" ] || die "the manifest for '$1' carries no image config — an unexpected registry shape"
+  config_json="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" \
+    "${REGISTRY_BASE}/blobs/${config_digest}")" \
+    || die "the registry config blob read for '$1' failed"
+  RECORDED_REVISION="$(printf '%s' "$config_json" | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty')"
+}
+
+# list_tags — every tag in the image repository, one per line, following
+# the registry's Link pagination.
+list_tags() {
+  local url="${REGISTRY_BASE}/tags/list" hdrs next resp
+  while :; do
+    hdrs="$(mktemp)"
+    resp="$(curl -sS -D "$hdrs" -H "Authorization: Bearer ${TOKEN}" "$url")" \
+      || { rm -f "$hdrs"; die "the registry tags list read failed"; }
+    printf '%s\n' "$resp" | jq -r '.tags[]?' \
+      || { rm -f "$hdrs"; die "the registry tags list was not valid JSON"; }
+    next="$(sed -n 's/^[Ll]ink:[[:space:]]*<\([^>]*\)>.*rel="next".*/\1/p' "$hdrs" | head -1)"
+    rm -f "$hdrs"
+    [ -n "$next" ] || break
+    url="$next"
+  done
+}
+
+# ---- The publication steps ---------------------------------------------------------
+
+# resolve_published_state — sets REUSE=1 when the tag is already published
+# for this exact revision; dies on an immutable-tag conflict (the #12
+# contract: reuse only when the recorded source revision matches,
+# otherwise fail — never replace a published version image).
+resolve_published_state() {
+  recorded_revision "$RELEASE_TAG"
+  if [ "$MANIFEST_EXISTS" -eq 0 ]; then
+    REUSE=0
+    printf 'Tag %s is not published yet: building, smoke-testing, and publishing the tested image.\n' \
+      "$RELEASE_TAG"
+    return 0
+  fi
+  if [ -z "$RECORDED_REVISION" ]; then
+    die "tag ${RELEASE_TAG} is already published but records no source revision; the #12 contract reuses a published tag only when its recorded revision matches — refusing to reuse or replace it"
+  fi
+  if [ "$RECORDED_REVISION" != "$RELEASE_REVISION" ]; then
+    die "tag ${RELEASE_TAG} is already published for revision ${RECORDED_REVISION}, but this run publishes ${RELEASE_REVISION}; published version tags are immutable — refusing to replace it"
+  fi
+  REUSE=1
+  printf 'Tag %s is already published for revision %s: reusing the published image (no rebuild, no re-push); the latest alias is still reconciled below.\n' \
+    "$RELEASE_TAG" "$RELEASE_REVISION"
+}
+
+build_candidate() {
+  printf 'Building the linux/arm64 candidate %s (revision %s)...\n' \
+    "$CANDIDATE" "$RELEASE_REVISION"
+  docker buildx build \
+    --platform linux/arm64 \
+    --load \
+    --tag "$CANDIDATE" \
+    --label "org.opencontainers.image.revision=${RELEASE_REVISION}" \
+    --label "org.opencontainers.image.version=${RELEASE_TAG}" \
+    --label "org.opencontainers.image.source=${SOURCE_URL}" \
+    --label "org.opencontainers.image.title=para-dashboard" \
+    "$REPO_ROOT"
+}
+
+smoke_candidate() {
+  printf 'Smoke-testing the exact candidate (scripts/smoke-image.sh)...\n'
+  "$REPO_ROOT/scripts/smoke-image.sh" "$CANDIDATE"
+}
+
+registry_login() {
+  printf '%s' "$RELEASE_TOKEN" | docker login "$GHCR_HOST" -u "$RELEASE_ACTOR" --password-stdin
+}
+
+push_candidate() {
+  printf 'Publishing the tested image as %s:%s...\n' "$RELEASE_IMAGE" "$RELEASE_TAG"
+  docker tag "$CANDIDATE" "${RELEASE_IMAGE}:${RELEASE_TAG}"
+  docker push "${RELEASE_IMAGE}:${RELEASE_TAG}"
+}
+
+# verify_published — the registry must now serve the tag with this run's
+# revision recorded: the round trip proves the tested image is what the
+# tag resolves to.
+verify_published() {
+  recorded_revision "$RELEASE_TAG"
+  [ "$MANIFEST_EXISTS" -eq 1 ] || die "the pushed tag ${RELEASE_TAG} does not resolve in the registry"
+  [ "$RECORDED_REVISION" = "$RELEASE_REVISION" ] \
+    || die "the published tag records revision '${RECORDED_REVISION}', want ${RELEASE_REVISION}"
+  PUBLISHED_DIGEST="$DIGEST"
+}
+
+# update_latest_alias — point `latest` at the numerically highest
+# published stable version: on every run (publication, reuse, repair,
+# backport), and never at a lower one. The retag copies the existing
+# manifest — no rebuild, no re-push of the version image.
+update_latest_alias() {
+  local highest digest latest_digest
+  list_tags >"$TMP_DIR/tags.txt"
+  highest="$(highest_stable_tag <"$TMP_DIR/tags.txt")"
+  [ -n "$highest" ] || die "no canonical stable tags in the registry after publication — cannot resolve latest"
+
+  manifest_of "$highest" >/dev/null \
+    || die "the highest stable tag ${highest} vanished between listing and reading — registry state changed mid-run"
+  digest="$DIGEST"
+
+  latest_digest=""
+  if manifest_of "latest" >/dev/null; then
+    latest_digest="$DIGEST"
+  fi
+  if [ "$latest_digest" = "$digest" ]; then
+    printf 'latest already points at the highest published version %s (%s).\n' "$highest" "$digest"
+    return 0
+  fi
+
+  printf 'Pointing latest at the highest published version %s (%s)...\n' "$highest" "$digest"
+  docker buildx imagetools create -t "${RELEASE_IMAGE}:latest" "${RELEASE_IMAGE}@${digest}"
+
+  # Verify the alias landed: latest must now resolve to that digest.
+  latest_digest=""
+  if manifest_of "latest" >/dev/null; then
+    latest_digest="$DIGEST"
+  fi
+  [ "$latest_digest" = "$digest" ] \
+    || die "latest resolves to ${latest_digest:-<nothing>}, want ${digest} (${highest})"
+  printf 'latest -> %s (%s)\n' "$highest" "$digest"
+}
+
+cleanup() {
+  local status=$?
+  if [ -n "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
+  fi
+  return "$status"
+}
+trap cleanup EXIT
+
+main() {
+  preflight
+  TMP_DIR="$(mktemp -d)"
+  MANIFEST_FILE="$TMP_DIR/manifest.json"
+
+  fetch_token
+  resolve_published_state
+
+  if [ "$REUSE" -eq 0 ]; then
+    build_candidate
+    smoke_candidate
+  fi
+
+  # The alias step retags through the registry, so it needs the login on
+  # every path — including the reuse path, where no push happened above.
+  registry_login
+
+  if [ "$REUSE" -eq 0 ]; then
+    push_candidate
+    verify_published
+  fi
+
+  update_latest_alias
+
+  printf 'Done: %s:%s (%s), revision %s — latest reconciled.\n' \
+    "$RELEASE_IMAGE" "$RELEASE_TAG" "$PUBLISHED_DIGEST" "$RELEASE_REVISION"
+}
+
+# Guarded so the pure helpers (is_canonical_tag, highest_stable_tag) can be
+# sourced by a test harness; executing the script publishes.
+if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
+  main "$@"
+fi

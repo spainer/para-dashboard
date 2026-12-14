@@ -1,0 +1,164 @@
+name: Release
+
+# Publish one tested release image per qualifying tag (issue #30, resolving
+# the #12 release contract): the canonical vMAJOR.MINOR.PATCH tags only, each
+# gated on the full check suite plus a native smoke test of the exact image,
+# published to the public GHCR package as ghcr.io/<owner>/<repo>:<tag> — the
+# tested image, never rebuilt for publication — with `latest` kept at the
+# digest of the numerically highest published stable version.
+#
+# - validate checks the tag against the canonical form. A non-canonical tag
+#   (prerelease, build metadata, other shapes) skips the publication jobs
+#   green; a canonical tag that cannot be used verbatim as a Docker tag
+#   (longer than 128 characters) fails validation — tags are never renamed.
+# - backend, frontend, and browser mirror the CI checks exactly: the release
+#   gate is the same deterministic suite, not a new one.
+# - release runs on a native linux/arm64 runner and owns the whole
+#   publication (scripts/publish-release.sh): build the linux/arm64 candidate
+#   with the source revision recorded as an OCI label, smoke-test the exact
+#   candidate natively (scripts/smoke-image.sh — zero-Provider startup and
+#   runtime configuration over a read-only fixture mount), push the tested
+#   image, and reconcile `latest`. An already-published version tag is reused
+#   only when its recorded revision matches this run's; a mismatch fails.
+#   The workflow-level concurrency group serializes publication across runs,
+#   so two tag pushes never race for the alias.
+
+on:
+  push:
+    tags: ['v*']
+
+# One publication at a time, queueed rather than cancelled: `latest` is a
+# single moving reference, and the immutable-tag reuse check reads the
+# registry state the previous run wrote.
+concurrency:
+  group: release-publication
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate the release tag
+    runs-on: ubuntu-latest
+    outputs:
+      canonical: ${{ steps.tag.outputs.canonical }}
+    steps:
+      - id: tag
+        name: Check the tag against the canonical stable form
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The canonical stable tag form (issue #12): vMAJOR.MINOR.PATCH,
+          # each component a nonnegative decimal integer with no leading
+          # zeros except zero itself. scripts/publish-release.sh applies the
+          # same rule; this job decides whether publication runs at all.
+          if ! printf '%s' "$TAG" | grep -qE '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "canonical=false" >> "$GITHUB_OUTPUT"
+            echo "'${TAG}' is not a canonical stable tag (vMAJOR.MINOR.PATCH); publication jobs skip."
+            exit 0
+          fi
+          # A tag is published verbatim as the image tag, and Docker tags are
+          # capped at 128 characters. A canonical tag that cannot be used
+          # verbatim fails here — the release never renames a tag.
+          if [ "${#TAG}" -gt 128 ]; then
+            echo "::error::tag '${TAG}' is canonical but ${#TAG} characters long; Docker tags are capped at 128 characters, and releases never rename tags"
+            exit 1
+          fi
+          echo "canonical=true" >> "$GITHUB_OUTPUT"
+          echo "'${TAG}' is a canonical stable tag."
+
+  backend:
+    name: Backend (pytest)
+    if: needs.validate.outputs.canonical == 'true'
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # setup-uv publishes no moving major tag, so pin the v10.4.2 commit
+      # (upstream's documented supply-chain practice; the same pin as ci.yml).
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      # uv resolves the Python version pinned in backend/.python-version.
+      - name: Run pytest
+        working-directory: backend
+        run: uv run pytest
+
+  frontend:
+    name: Frontend (type-check + Vitest)
+    if: needs.validate.outputs.canonical == 'true'
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          # The range Vite 8 and Nuxt UI 4 require (README: Prerequisites).
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Type-check
+        working-directory: frontend
+        run: npm run type-check
+      - name: Run Vitest
+        working-directory: frontend
+        run: npm run test
+
+  browser:
+    name: Browser smoke (Playwright)
+    if: needs.validate.outputs.canonical == 'true'
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Install Chromium with system dependencies
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      # playwright.config.ts starts the documented services itself and fails
+      # the run when one does not become ready in time (the same job as ci.yml).
+      - name: Run the Playwright browse suite
+        working-directory: frontend
+        run: npm run test:e2e
+
+  release:
+    name: Publish the tested image (linux/arm64)
+    # Skipped when any check failed or was skipped (a non-canonical tag):
+    # publication requires the full suite green on this exact commit.
+    if: needs.validate.outputs.canonical == 'true'
+    needs: [validate, backend, frontend, browser]
+    # Native linux/arm64: the build, the smoke test, and the published image
+    # are all the same architecture — no emulation, no cross-build.
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      # The publication contract lives in scripts/publish-release.sh (build
+      # with the revision recorded, smoke the exact candidate, push the
+      # tested image, reuse-or-fail on an existing tag, reconcile latest).
+      # GITHUB_TOKEN carries packages: write for this repository's package;
+      # the GHCR package itself must be public (README: Releases).
+      - name: Publish the release image
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_IMAGE: ghcr.io/${{ github.repository }}
+          RELEASE_REVISION: ${{ github.sha }}
+          RELEASE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ACTOR: ${{ github.actor }}
+        run: scripts/publish-release.sh

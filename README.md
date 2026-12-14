@@ -32,9 +32,9 @@ Undocumented `/api/v1` paths return the documented `route_not_found` problem
 | `frontend/`  | Vue 3 + Nuxt UI + Vite app                             |
 | `providers/` | Independently packaged Provider plugins (sample, file, markdown, task) |
 | `Dockerfile` | One private ARM64 container: SPA + API + bundled plugins on one port |
-| `scripts/`   | `verify-container.sh` — native verification of the container build |
+| `scripts/`   | `verify-container.sh` (native build verification), `smoke-image.sh` + `publish-release.sh` (release publication) |
 | `docs/`      | REST contract (`openapi.yaml`), agent and domain docs  |
-| `.github/`   | CI push checks: pytest, Vitest, Playwright             |
+| `.github/`   | CI push checks and the release workflow                |
 
 ## Prerequisites
 
@@ -713,8 +713,61 @@ The full run builds the frontend and a throwaway Python environment (it
 never touches the development `backend/.venv`), starts the app twice — once
 with no Providers, once with the File plugin over the fixture — and reports
 every check; any failure exits nonzero. The `--url` run executes the same
-zero-Provider HTTP checks against an already-running dashboard: the smoke
-test the release workflow (issue #30) runs against the built image.
+zero-Provider HTTP checks against an already-running dashboard: they are the
+first phase of `scripts/smoke-image.sh`, the native smoke test the release
+workflow runs against the built image before publishing it (see
+[Releases](#releases)).
+
+## Releases
+
+Pushing a canonical stable tag publishes one tested image to the GHCR
+package `ghcr.io/spainer/para-dashboard` (issue #30, resolving the #12
+release contract):
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) validates
+the tag, runs the full CI check suite (the same three jobs as CI) on the
+tagged commit, then — on a native linux/arm64 runner — builds the
+linux/arm64 image with the source revision recorded as an OCI label,
+smoke-tests the exact candidate natively (`scripts/smoke-image.sh`: the
+zero-Provider startup checks against the running image, then a restart with
+runtime configuration and a read-only fixture mount), and pushes that same
+tested image under the tag — never rebuilt for publication. The publication
+rules:
+
+- **Canonical tags only.** The tag must be `vMAJOR.MINOR.PATCH` — each
+  component a nonnegative integer, no leading zeros except zero itself.
+  Prereleases, build metadata, and any other tag shape skip publication
+  (their runs stay green). A canonical tag too long to be used verbatim as
+  a Docker tag (over 128 characters) fails validation — a release never
+  renames a tag.
+- **Version tags are immutable.** A rerun of a published tag reuses the
+  published image only when the image's recorded source revision matches
+  the tagged commit; a mismatch fails the run rather than replacing the
+  image. A matching rerun still reconciles `latest`, so a failed run can be
+  repaired without rebuilding.
+- **`latest` points at the numerically highest published stable version** —
+  highest per component, not lexicographically — on every run, including
+  repairs and backports, and it never moves backwards.
+- **Publication is serialized** across runs (one at a time, queueed rather
+  than cancelled), so two tag pushes never race for the alias.
+
+Pull a published release:
+
+```bash
+docker pull ghcr.io/spainer/para-dashboard:v1.0.0   # or :latest
+```
+
+The GHCR package must be set to **public** once — GitHub creates it private
+by default; change the package's visibility after the first publish (the
+workflow authenticates with the run's `GITHUB_TOKEN` and needs no stored
+secrets). The image carries the same runtime contract as
+[Run as one private container](#run-as-one-private-container): port 8000,
+`PARA_PROVIDERS` at runtime, PARA trees mounted read-only.
 
 ## Continuous integration
 
@@ -735,8 +788,9 @@ the documented services itself — Litestar on 8000 with the sample Providers
 configured, Vite on 5173 — and fails the run if either does not become ready
 in time; Vite's readiness check goes through the proxy, so the suite only
 starts once the browser-to-API route answers end to end. Every `v*` tag push
-runs the same checks; release publication (a separate workflow) restricts
-itself to the canonical `vMAJOR.MINOR.PATCH` form.
+runs the same checks; the release workflow (see [Releases](#releases))
+restricts itself to the canonical `vMAJOR.MINOR.PATCH` form and gates
+publication on this same suite passing on the tagged commit.
 
 Run the same checks locally:
 
