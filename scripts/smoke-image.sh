@@ -123,6 +123,13 @@ make_fixture() {
     "$FIXTURE_DIR/Archives"
   printf 'Website brief\n' >"$FIXTURE_DIR/Projects/Website/brief.md"
   printf 'Design mock\n' >"$FIXTURE_DIR/Projects/Website/design/mock.md"
+  # mktemp's top directory is 0700 and a bind mount keeps the host's mode:
+  # the container reads the fixture as its non-root user (uid 10001), which
+  # 0700 denies — the File Provider's read fails with EACCES on traversal.
+  # The fixture is throwaway data, so make it world-readable (directories
+  # traversable, files readable) regardless of the host umask. The :ro
+  # mount still rejects every write.
+  chmod -R a+rX "$FIXTURE_DIR"
 }
 
 fixture_fingerprint() {
