@@ -2,8 +2,8 @@
 #
 # verify-container.sh — verify the container build natively (issue #29).
 #
-#   scripts/verify-container.sh          full verification: build + checks
-#   scripts/verify-container.sh --url URL  smoke an already-running dashboard
+#   scripts/verify-container.sh               full verification: build + checks
+#   scripts/verify-container.sh --url URL     smoke an already-running dashboard
 #
 # The full run replicates the Dockerfile's stages on this machine — the
 # native linux/arm64 candidate, no container runtime required — and
@@ -25,7 +25,9 @@
 # running dashboard — the check the release workflow (issue #30) reuses
 # against the built image. It never builds or starts anything.
 #
-# Requirements: node + npm (frontend build), uv (Python environment), curl.
+# Requirements: node + npm (frontend build), uv 0.12.9 (the Dockerfile's
+# pin; preflight enforces it), curl. The venv builds on Python 3.14, the
+# image's interpreter.
 # The full run never touches the development backend/.venv: it builds a
 # throwaway backend/.container-venv and removes it on success (on failure it
 # is kept, with the server log, for debugging).
@@ -40,6 +42,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT=8123 # the fixed verification port; occupied means fail, never re-pick
 BASE_URL="http://127.0.0.1:${PORT}"
 VENV_DIR="${REPO_ROOT}/backend/.container-venv"
+# The Dockerfile's pins: uv resolves the lock, the image ships Python 3.14.
+# The native build mirrors both, so the verified environment is the one the
+# image carries (preflight enforces the uv pin; build_python the Python).
+UV_PIN="0.12.9"
+PYTHON_PIN="3.14"
 
 MODE="full"
 SERVER_PID=""
@@ -231,6 +238,13 @@ preflight() {
   command -v npm >/dev/null 2>&1 || die "npm is required (frontend build)"
   command -v uv >/dev/null 2>&1 || die "uv is required (Python environment)"
   command -v curl >/dev/null 2>&1 || die "curl is required"
+  # The Dockerfile pins uv==${UV_PIN}; a different uv could resolve the lock
+  # differently, so the native build must run the pinned one.
+  local uv_version
+  uv_version="$(uv --version | awk '{print $2}')"
+  if [ "$uv_version" != "$UV_PIN" ]; then
+    die "uv ${uv_version} found, but the Dockerfile pins uv ${UV_PIN}; install it (pip install uv==${UV_PIN}) or bump both pins together"
+  fi
 }
 
 build_web() {
@@ -241,11 +255,38 @@ build_web() {
 build_python() {
   printf 'Building the Python environment (uv, as the Dockerfile runtime stage)...\n'
   rm -rf "$VENV_DIR"
+  # --python mirrors the image's interpreter (python:3.14-slim-bookworm);
+  # backend/.python-version pins the same, but pinning here keeps the native
+  # build honest even if that file drifts.
   UV_PROJECT_ENVIRONMENT="$VENV_DIR" \
-    uv sync --project "$REPO_ROOT/backend" --no-dev --no-editable
+    uv sync --project "$REPO_ROOT/backend" --python "$PYTHON_PIN" \
+      --no-dev --no-editable
   uv pip install --python "$VENV_DIR/bin/python" \
     "$REPO_ROOT/providers/file" \
     "$REPO_ROOT/providers/markdown"
+}
+
+# The runtime stage copies the venv to the exact path it was built at
+# (/opt/venv) so the console scripts' shebangs stay valid; the native mirror
+# runs the venv where it was built. These checks verify that property — and
+# the pinned interpreter — on the built environment itself.
+build_artifact_checks() {
+  printf 'Build artifact checks (mirroring the runtime stage):\n'
+
+  local py_version
+  py_version="$("$VENV_DIR/bin/python" --version 2>&1)"
+  case "$py_version" in
+    "Python ${PYTHON_PIN}."*) pass "the venv interpreter is ${py_version} (the image's ${PYTHON_PIN})" ;;
+    *) fail "the venv interpreter is '${py_version}', want Python ${PYTHON_PIN}.*" ;;
+  esac
+
+  local shebang
+  shebang="$(head -1 "$VENV_DIR/bin/uvicorn")"
+  if [ "$shebang" = "#!${VENV_DIR}/bin/python" ]; then
+    pass "the venv's uvicorn shebang resolves inside the venv"
+  else
+    fail "uvicorn shebang '${shebang}', want '#!${VENV_DIR}/bin/python'"
+  fi
 }
 
 start_server() {
@@ -331,7 +372,10 @@ cleanup() {
 trap cleanup EXIT
 
 usage() {
-  sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  # The script's own header comment, up to the first line that is not a
+  # comment — robust to header edits (no hardcoded line range to drift).
+  awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print } else exit }' \
+    "${BASH_SOURCE[0]}"
 }
 
 # ---- Entry point -------------------------------------------------------------------
@@ -349,6 +393,7 @@ case "${1:-}" in
     ;;
   --help | -h)
     usage
+    exit 0
     ;;
   "")
     preflight
@@ -357,6 +402,7 @@ case "${1:-}" in
     SERVER_LOG="$TMP_DIR/server.log"
     build_web
     build_python
+    build_artifact_checks
 
     # Phase 1: the candidate with no active Providers (the default).
     printf '\n--- Phase 1: no Providers (startup default) ---\n'

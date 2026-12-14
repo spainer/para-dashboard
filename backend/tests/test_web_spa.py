@@ -89,6 +89,16 @@ def test_web_dist_pointing_at_a_file_fails_startup(
         create_app()
 
 
+def test_blank_web_dist_reports_the_empty_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whitespace-only is the empty setting, with the actionable message."""
+    monkeypatch.setenv(WEB_DIST_ENV_VAR, "   ")
+    with pytest.raises(WebDistConfigError) as excinfo:
+        create_app()
+    assert "set but empty" in str(excinfo.value)
+
+
 def test_without_web_dist_the_app_stays_api_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -45,7 +45,9 @@ def parse_web_dist(raw: str | None) -> Path | None:
     """
     if raw is None:
         return None
-    if not raw:
+    if not raw.strip():
+        # Whitespace-only counts as the empty setting: the actionable
+        # message beats "not a directory" for a value that carries no path.
         raise WebDistConfigError(
             f"{WEB_DIST_ENV_VAR} is set but empty; unset it to serve only "
             "the API, or point it at the built frontend directory."
