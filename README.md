@@ -765,8 +765,9 @@ docker pull ghcr.io/spainer/para-dashboard:v1.0.0   # or :latest
 ```
 
 The GHCR package must be set to **public** once — GitHub creates packages
-private by default. The workflow verifies the package's visibility on every
-run and fails loudly while it is private, pointing at the one-time settings
+private by default. The workflow verifies on every run that the image pulls
+anonymously — the registry itself is the authority for what "public" means
+— and fails loudly while it is private, pointing at the one-time settings
 page (the workflow authenticates with the run's `GITHUB_TOKEN` and needs no
 stored secrets). The image carries the same runtime contract as
 [Run as one private container](#run-as-one-private-container): port 8000,

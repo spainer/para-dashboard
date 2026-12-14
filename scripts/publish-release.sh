@@ -18,9 +18,9 @@
 #   rebuild, no re-push) — so a rerun can repair a failed `latest` update
 #   without replacing the version image.
 # - The package must be public: GitHub creates GHCR packages private by
-#   default, so the run verifies the package's visibility and fails loudly
-#   (pointing at the one-time settings fix) while it is private — a green
-#   release with an invisible image fails the contract.
+#   default, so the run verifies the image pulls anonymously and fails
+#   loudly (pointing at the one-time settings fix) while it is private —
+#   a green release with an invisible image fails the contract.
 # - The `latest` alias: after publication (or reuse), `latest` is pointed
 #   at the digest of the numerically highest published stable version
 #   whose image records a source revision — the tested-image path; an
@@ -59,6 +59,7 @@ CANDIDATE="para-dashboard:candidate"
 TOKEN=""
 IMAGE_PATH=""
 REGISTRY_BASE=""
+TOKEN_SERVICE=""
 SOURCE_URL=""
 DIGEST=""
 MANIFEST_EXISTS=0
@@ -94,6 +95,7 @@ preflight() {
   RELEASE_IMAGE="$(printf '%s' "$RELEASE_IMAGE" | tr '[:upper:]' '[:lower:]')"
   IMAGE_PATH="${RELEASE_IMAGE#ghcr.io/}"
   REGISTRY_BASE="https://${GHCR_HOST}/v2/${IMAGE_PATH}"
+  TOKEN_SERVICE="https://${GHCR_HOST}/token"
   SOURCE_URL="https://github.com/${IMAGE_PATH}"
 
   command -v docker >/dev/null 2>&1 || die "docker is required"
@@ -301,32 +303,31 @@ verify_published() {
 # visibility is a one-time manual change in the package settings. A private
 # package would make the release green while the image is invisible to
 # docker pull, so this fails the run loudly instead of trusting a README
-# note. The package appears in the repository's package list once the push
-# links it, which can lag a few seconds — retry briefly.
+# note. The registry itself is the authority — a public package serves its
+# manifest to an anonymous pull, a private one answers 401 — so the gate
+# asks exactly what docker pull asks. (The Packages REST API cannot answer
+# this: it exposes no repository-scoped package endpoint at all, and the
+# first version of this gate queried one that does not exist, so it always
+# saw an empty list and failed even a correctly published release.) The
+# package link can lag a few seconds after the push — retry briefly.
 verify_package_public() {
-  local pkg_name="${IMAGE_PATH#*/}"
-  local api_url="https://api.github.com/repos/${IMAGE_PATH}/packages?package_type=container"
-  local visibility
+  local pkg_name="${IMAGE_PATH#*/}" resp token
   # Six short tries: the first push can take a few seconds to link the
-  # package into the repository's package list.
+  # package into the registry's anonymous reads.
   for _ in 1 2 3 4 5 6; do
-    visibility="$(curl -fsS -H "Authorization: Bearer ${RELEASE_TOKEN}" \
-      -H "Accept: application/vnd.github+json" "$api_url" 2>/dev/null \
-      | jq -r --arg name "$pkg_name" \
-        '.[]? | select((.name | ascii_downcase) == ($name | ascii_downcase)) | .visibility' \
-        2>/dev/null | head -1 || true)"
-    case "$visibility" in
-      public)
-        printf 'Package %s is public.\n' "$pkg_name"
-        return 0
-        ;;
-      private | internal)
-        die "the GHCR package ${IMAGE_PATH} is ${visibility}; the release contract publishes a public package. GitHub has no API for this — change it once in the UI: https://github.com/${IMAGE_PATH}/packages -> open ${pkg_name} -> gear icon -> Danger Zone -> Change visibility -> Public, then rerun this release."
-        ;;
-    esac
+    resp="$(curl -fsS "${TOKEN_SERVICE}?service=${GHCR_HOST}&scope=repository:${IMAGE_PATH}:pull" 2>/dev/null)" || resp=""
+    token="$(printf '%s' "$resp" | jq -r '.token // .access_token // empty' 2>/dev/null || true)"
+    if [ -n "$token" ] &&
+      curl -fsS -o /dev/null \
+        -H "Authorization: Bearer ${token}" \
+        -H "Accept: ${MANIFEST_ACCEPT}" \
+        "${REGISTRY_BASE}/manifests/${RELEASE_TAG}" 2>/dev/null; then
+      printf 'Package %s is public — the image pulls anonymously.\n' "$pkg_name"
+      return 0
+    fi
     sleep 5
   done
-  die "the GHCR package ${IMAGE_PATH} did not appear in the repository's package list after publication — check https://github.com/${IMAGE_PATH}/packages"
+  die "the GHCR package ${IMAGE_PATH} is not publicly pullable after publication — the release contract publishes a public package. Change the visibility once in the UI: https://github.com/${IMAGE_PATH}/packages -> open ${pkg_name} -> gear icon -> Danger Zone -> Change visibility -> Public, then rerun this release."
 }
 
 # update_latest_alias — point `latest` at the numerically highest published
