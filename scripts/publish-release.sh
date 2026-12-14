@@ -330,11 +330,39 @@ verify_package_public() {
   die "the GHCR package ${IMAGE_PATH} is not publicly pullable after publication — the release contract publishes a public package. Change the visibility once in the UI: https://github.com/${IMAGE_PATH}/packages -> open ${pkg_name} -> gear icon -> Danger Zone -> Change visibility -> Public, then rerun this release."
 }
 
+# copy_manifest SRC DST — copy SRC's manifest verbatim to DST: read the
+# bytes and the Content-Type the registry served for SRC, PUT them back
+# under DST with the run's push-scoped token. The bytes — and with them
+# the digest — are preserved by construction, which is what "latest
+# resolves to the tested image's digest" must mean. (docker buildx
+# imagetools create is not a verbatim copy: it wraps the source in a
+# manifest list even for a single source, so latest would resolve to a
+# different digest — the v0.1.0 repair run caught that.)
+copy_manifest() {
+  local src="$1" dst="$2" hdrs ctype
+  hdrs="$(mktemp)"
+  curl -fsS -o "$MANIFEST_FILE" -D "$hdrs" \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "Accept: ${MANIFEST_ACCEPT}" \
+    "${REGISTRY_BASE}/manifests/${src}" \
+    || { rm -f "$hdrs"; die "the manifest read for '${src}' failed"; }
+  ctype="$(sed -n 's/^[Cc]ontent-[Tt]ype:[[:space:]]*//p' "$hdrs" | tr -d '\r' | head -1)"
+  rm -f "$hdrs"
+  [ -n "$ctype" ] || die "the registry reported no Content-Type for the manifest of '${src}'"
+  curl -fsS -o /dev/null -X PUT \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "Content-Type: ${ctype}" \
+    --data-binary "@${MANIFEST_FILE}" \
+    "${REGISTRY_BASE}/manifests/${dst}" \
+    || die "the registry rejected copying the manifest of '${src}' to '${dst}'"
+}
+
 # update_latest_alias — point `latest` at the numerically highest published
 # stable version whose image records a source revision (the tested-image
 # path): on every run (publication, reuse, repair, backport), and never at
-# a lower one. The retag copies the existing manifest — no rebuild, no
-# re-push of the version image.
+# a lower one. The retag copies the existing manifest verbatim through the
+# registry API — no rebuild, no re-push of the version image, and latest
+# resolves to the tested image's digest by construction.
 update_latest_alias() {
   local source_tag digest latest_digest
   list_tags >"$TMP_DIR/tags.txt"
@@ -356,7 +384,7 @@ update_latest_alias() {
   fi
 
   printf 'Pointing latest at the highest tested stable version %s (%s)...\n' "$source_tag" "$digest"
-  docker buildx imagetools create -t "${RELEASE_IMAGE}:latest" "${RELEASE_IMAGE}@${digest}"
+  copy_manifest "$source_tag" "latest"
 
   # Verify the alias landed: latest must now resolve to that digest.
   latest_digest=""
@@ -388,13 +416,10 @@ main() {
   if [ "$REUSE" -eq 0 ]; then
     build_candidate
     smoke_candidate
-  fi
-
-  # The alias step retags through the registry, so it needs the login on
-  # every path — including the reuse path, where no push happened above.
-  registry_login
-
-  if [ "$REUSE" -eq 0 ]; then
+    # docker push authenticates through this login. The reuse path — and
+    # the alias step, a verbatim registry copy carrying the run's token —
+    # need no daemon login.
+    registry_login
     push_candidate
     verify_published
   fi
