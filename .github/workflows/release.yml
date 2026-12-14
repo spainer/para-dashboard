@@ -5,7 +5,8 @@ name: Release
 # gated on the full check suite plus a native smoke test of the exact image,
 # published to the public GHCR package as ghcr.io/<owner>/<repo>:<tag> — the
 # tested image, never rebuilt for publication — with `latest` kept at the
-# digest of the numerically highest published stable version.
+# digest of the numerically highest published stable version whose image
+# records a source revision.
 #
 # - validate checks the tag against the canonical form. A non-canonical tag
 #   (prerelease, build metadata, other shapes) skips the publication jobs
@@ -44,16 +45,18 @@ jobs:
     outputs:
       canonical: ${{ steps.tag.outputs.canonical }}
     steps:
+      - uses: actions/checkout@v7
       - id: tag
         name: Check the tag against the canonical stable form
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          # The canonical stable tag form (issue #12): vMAJOR.MINOR.PATCH,
-          # each component a nonnegative decimal integer with no leading
-          # zeros except zero itself. scripts/publish-release.sh applies the
-          # same rule; this job decides whether publication runs at all.
-          if ! printf '%s' "$TAG" | grep -qE '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+          # The canonical stable tag rule lives in scripts/publish-release.sh
+          # (CANONICAL_TAG_RE, via is_canonical_tag); sourcing it here keeps
+          # this job and the publication script from drifting apart. The
+          # script's main() is guarded, so sourcing only defines helpers.
+          source scripts/publish-release.sh
+          if ! is_canonical_tag "$TAG"; then
             echo "canonical=false" >> "$GITHUB_OUTPUT"
             echo "'${TAG}' is not a canonical stable tag (vMAJOR.MINOR.PATCH); publication jobs skip."
             exit 0

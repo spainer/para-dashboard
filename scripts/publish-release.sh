@@ -17,9 +17,15 @@
 #   mismatch fails the run, a match reuses the published image (no
 #   rebuild, no re-push) — so a rerun can repair a failed `latest` update
 #   without replacing the version image.
+# - The package must be public: GitHub creates GHCR packages private by
+#   default, so the run verifies the package's visibility and fails loudly
+#   (pointing at the one-time settings fix) while it is private — a green
+#   release with an invisible image fails the contract.
 # - The `latest` alias: after publication (or reuse), `latest` is pointed
-#   at the digest of the numerically highest published stable version —
-#   on every run, including repairs and backports, and never backwards.
+#   at the digest of the numerically highest published stable version
+#   whose image records a source revision — the tested-image path; an
+#   out-of-band push can never take the alias. On every run, including
+#   repairs and backports, and never backwards.
 #
 # Environment (all required):
 #   RELEASE_TAG        the canonical tag to publish, e.g. v1.2.3
@@ -39,9 +45,10 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GHCR_HOST="ghcr.io"
 # The canonical stable tag form (issue #12): vMAJOR.MINOR.PATCH, each
 # component a nonnegative decimal integer with no leading zeros except
-# zero itself. The workflow's validate job applies the same rule before
-# this script runs; the alias step below filters the registry's tags with
-# it, so only canonical stable versions can ever become `latest`.
+# zero itself. The workflow's validate job sources this script and applies
+# the same rule before publication runs; the alias step below filters the
+# registry's tags with it, so only canonical stable versions can ever
+# become `latest`.
 CANONICAL_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 # The manifest types the registry may serve (the image is a single-platform
 # manifest; the list types cover index/manifest-list shapes defensively).
@@ -67,24 +74,6 @@ die() { printf 'publish-release: %s\n' "$1" >&2; exit 1; }
 is_canonical_tag() {
   [ $# -eq 1 ] || return 1
   printf '%s' "$1" | grep -qE "$CANONICAL_TAG_RE"
-}
-
-# highest_stable_tag — stdin: one tag per line; stdout: the numerically
-# highest canonical stable tag (v-prefixed), empty when there is none.
-# Numeric order per component: v1.10.0 outranks v1.9.0; a backport or a
-# rerun can never surface a lower version as the highest.
-highest_stable_tag() {
-  local version
-  # grep exits 1 when nothing matches; under pipefail that would abort the
-  # caller — the empty case is handled by the [ -n ] check below.
-  version="$(
-    { grep -E "$CANONICAL_TAG_RE" || true; } |
-      sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1
-  )"
-  if [ -n "$version" ]; then
-    printf 'v%s\n' "$version"
-  fi
-  return 0
 }
 
 # ---- Preflight ---------------------------------------------------------------------
@@ -174,6 +163,55 @@ recorded_revision() {
   RECORDED_REVISION="$(printf '%s' "$config_json" | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty')"
 }
 
+# revision_of_tag TAG — stdout: the source revision recorded in TAG's
+# published manifest, empty when the tag is missing or records none. A
+# read-only probe for the alias selection: it leaves the caller's state
+# globals (PUBLISHED_DIGEST and friends) untouched — only the manifest
+# read scratch (DIGEST/MANIFEST_EXISTS) is disturbed, and every caller
+# that needs those reads the manifest again.
+revision_of_tag() {
+  local config_digest config_json
+  if ! manifest_of "$1"; then
+    return 0
+  fi
+  config_digest="$(jq -r '.config.digest // empty' "$MANIFEST_FILE")"
+  [ -n "$config_digest" ] || return 0
+  config_json="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" \
+    "${REGISTRY_BASE}/blobs/${config_digest}" 2>/dev/null)" || return 0
+  printf '%s' "$config_json" | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty'
+}
+
+# highest_tested_stable_tag — stdin: one tag per line; stdout: the
+# numerically highest canonical stable tag whose published manifest records
+# a source revision, empty when none does. Numeric order per component:
+# v1.10.0 outranks v1.9.0. The workflow's build always records the
+# revision (and the reuse check requires it to match), so this selects
+# among images that passed the tested-image path; an out-of-band tag
+# without the recorded revision can never become `latest`.
+highest_tested_stable_tag() {
+  local ordered version tag
+  # Highest first: keep the canonical stable tags, order them numerically
+  # per component (v1.10.0 outranks v1.9.0), then reverse, so the loop
+  # below returns the highest tag that records a source revision. The
+  # ascending sort is reversed with tac rather than a sort `-r` flag, which
+  # keeps the ordering unambiguous. grep exits 1 when nothing matches; under
+  # pipefail that would abort the caller — the empty case is handled by the
+  # caller's empty-output check.
+  ordered="$(
+    { grep -E "$CANONICAL_TAG_RE" || true; } |
+      sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tac
+  )"
+  while IFS= read -r version; do
+    [ -n "$version" ] || continue
+    tag="v${version}"
+    if [ -n "$(revision_of_tag "$tag")" ]; then
+      printf '%s\n' "$tag"
+      return 0
+    fi
+  done <<<"$ordered"
+  return 0
+}
+
 # list_tags — every tag in the image repository, one per line, following
 # the registry's Link pagination.
 list_tags() {
@@ -256,18 +294,53 @@ verify_published() {
   PUBLISHED_DIGEST="$DIGEST"
 }
 
-# update_latest_alias — point `latest` at the numerically highest
-# published stable version: on every run (publication, reuse, repair,
-# backport), and never at a lower one. The retag copies the existing
-# manifest — no rebuild, no re-push of the version image.
-update_latest_alias() {
-  local highest digest latest_digest
-  list_tags >"$TMP_DIR/tags.txt"
-  highest="$(highest_stable_tag <"$TMP_DIR/tags.txt")"
-  [ -n "$highest" ] || die "no canonical stable tags in the registry after publication — cannot resolve latest"
+# verify_package_public — the release contract publishes a public package
+# (issue #12/#30), but GitHub creates GHCR packages private by default and
+# visibility is a one-time manual change in the package settings. A private
+# package would make the release green while the image is invisible to
+# docker pull, so this fails the run loudly instead of trusting a README
+# note. The package appears in the repository's package list once the push
+# links it, which can lag a few seconds — retry briefly.
+verify_package_public() {
+  local pkg_name="${IMAGE_PATH#*/}"
+  local api_url="https://api.github.com/repos/${IMAGE_PATH}/packages?package_type=container"
+  local visibility
+  # Six short tries: the first push can take a few seconds to link the
+  # package into the repository's package list.
+  for _ in 1 2 3 4 5 6; do
+    visibility="$(curl -fsS -H "Authorization: Bearer ${RELEASE_TOKEN}" \
+      -H "Accept: application/vnd.github+json" "$api_url" 2>/dev/null \
+      | jq -r --arg name "$pkg_name" \
+        '.[]? | select((.name | ascii_downcase) == ($name | ascii_downcase)) | .visibility' \
+        2>/dev/null | head -1 || true)"
+    case "$visibility" in
+      public)
+        printf 'Package %s is public.\n' "$pkg_name"
+        return 0
+        ;;
+      private | internal)
+        die "the GHCR package ${IMAGE_PATH} is ${visibility}; the release contract publishes a public package. Change it once: https://github.com/repos/${IMAGE_PATH}/packages/container/${pkg_name}/settings -> Change visibility -> Public, then rerun this release."
+        ;;
+    esac
+    sleep 5
+  done
+  die "the GHCR package ${IMAGE_PATH} did not appear in the repository's package list after publication — check https://github.com/repos/${IMAGE_PATH}/packages"
+}
 
-  manifest_of "$highest" >/dev/null \
-    || die "the highest stable tag ${highest} vanished between listing and reading — registry state changed mid-run"
+# update_latest_alias — point `latest` at the numerically highest published
+# stable version whose image records a source revision (the tested-image
+# path): on every run (publication, reuse, repair, backport), and never at
+# a lower one. The retag copies the existing manifest — no rebuild, no
+# re-push of the version image.
+update_latest_alias() {
+  local source_tag digest latest_digest
+  list_tags >"$TMP_DIR/tags.txt"
+  source_tag="$(highest_tested_stable_tag <"$TMP_DIR/tags.txt")"
+  [ -n "$source_tag" ] \
+    || die "no published stable tag records a source revision — cannot resolve latest"
+
+  manifest_of "$source_tag" >/dev/null \
+    || die "the highest tested stable tag ${source_tag} vanished between listing and reading — registry state changed mid-run"
   digest="$DIGEST"
 
   latest_digest=""
@@ -275,11 +348,11 @@ update_latest_alias() {
     latest_digest="$DIGEST"
   fi
   if [ "$latest_digest" = "$digest" ]; then
-    printf 'latest already points at the highest published version %s (%s).\n' "$highest" "$digest"
+    printf 'latest already points at the highest tested stable version %s (%s).\n' "$source_tag" "$digest"
     return 0
   fi
 
-  printf 'Pointing latest at the highest published version %s (%s)...\n' "$highest" "$digest"
+  printf 'Pointing latest at the highest tested stable version %s (%s)...\n' "$source_tag" "$digest"
   docker buildx imagetools create -t "${RELEASE_IMAGE}:latest" "${RELEASE_IMAGE}@${digest}"
 
   # Verify the alias landed: latest must now resolve to that digest.
@@ -288,8 +361,8 @@ update_latest_alias() {
     latest_digest="$DIGEST"
   fi
   [ "$latest_digest" = "$digest" ] \
-    || die "latest resolves to ${latest_digest:-<nothing>}, want ${digest} (${highest})"
-  printf 'latest -> %s (%s)\n' "$highest" "$digest"
+    || die "latest resolves to ${latest_digest:-<nothing>}, want ${digest} (${source_tag})"
+  printf 'latest -> %s (%s)\n' "$source_tag" "$digest"
 }
 
 cleanup() {
@@ -323,14 +396,19 @@ main() {
     verify_published
   fi
 
+  # The contract publishes a public package; verify before touching the
+  # alias so a private package fails the run early, with the fix spelled
+  # out, rather than green-with-an-invisible-image.
+  verify_package_public
+
   update_latest_alias
 
   printf 'Done: %s:%s (%s), revision %s — latest reconciled.\n' \
     "$RELEASE_IMAGE" "$RELEASE_TAG" "$PUBLISHED_DIGEST" "$RELEASE_REVISION"
 }
 
-# Guarded so the pure helpers (is_canonical_tag, highest_stable_tag) can be
-# sourced by a test harness; executing the script publishes.
+# Guarded so the release workflow's validate job can source the helpers
+# (is_canonical_tag) without publishing; executing the script publishes.
 if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
   main "$@"
 fi

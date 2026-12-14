@@ -752,7 +752,9 @@ rules:
   repaired without rebuilding.
 - **`latest` points at the numerically highest published stable version** —
   highest per component, not lexicographically — on every run, including
-  repairs and backports, and it never moves backwards.
+  repairs and backports, and it never moves backwards. A tag counts for
+  this only when its image records the workflow's source revision, so an
+  out-of-band push can never take the alias.
 - **Publication is serialized** across runs (one at a time, queueed rather
   than cancelled), so two tag pushes never race for the alias.
 
@@ -762,10 +764,11 @@ Pull a published release:
 docker pull ghcr.io/spainer/para-dashboard:v1.0.0   # or :latest
 ```
 
-The GHCR package must be set to **public** once — GitHub creates it private
-by default; change the package's visibility after the first publish (the
-workflow authenticates with the run's `GITHUB_TOKEN` and needs no stored
-secrets). The image carries the same runtime contract as
+The GHCR package must be set to **public** once — GitHub creates packages
+private by default. The workflow verifies the package's visibility on every
+run and fails loudly while it is private, pointing at the one-time settings
+page (the workflow authenticates with the run's `GITHUB_TOKEN` and needs no
+stored secrets). The image carries the same runtime contract as
 [Run as one private container](#run-as-one-private-container): port 8000,
 `PARA_PROVIDERS` at runtime, PARA trees mounted read-only.
 
